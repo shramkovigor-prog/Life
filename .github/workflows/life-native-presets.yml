@@ -1,0 +1,36 @@
+name: Life native anatomy presets
+on:
+  push:
+    paths: ['.github/workflows/life-native-presets.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Generate age and sex anatomy from the same source
+        run: |
+          mkdir -p params out
+          python - <<'PY'
+          import json,pathlib
+          for name,gender,age in [('male',1,.5),('infant_f',0,0),('infant_m',1,0),('child_f',0,.095),('child_m',1,.095),('teen_f',0,.28),('teen_m',1,.28),('older_f',0,.95),('older_m',1,.95)]:
+              child=age<.1875
+              p=dict(name=name,gender=gender,age=age,rig='full',faceBones=True,faceShapes=True,speechShapes=True,tongue=True,detail='high',hair='short02' if gender or child else 'long01',eyes='brownlight',outfit='none',top='tropical_short_shirt',bottom='resort_shorts',shoes='shoes01',underwear=True,makeup=0,expression='neutral',muscle=.65 if gender and not child else .35,weight=.58 if child else .46,height=.5,african=.06,asian=.08,caucasian=.86,attractiveness=.7,garmentStyles={'tropical_short_shirt':{'pattern':'solid','color':'#30343b' if not child else '#e5ded1'},'resort_shorts':{'pattern':'solid','color':'#a0937c' if not child else '#d1c9b8'}})
+              pathlib.Path('params/'+name+'.json').write_text(json.dumps(p))
+          PY
+          for f in params/*.json; do
+            npx -y ara3d@0.24.0 export --params "$f" --detail high --formats glb --animations idle,walk,run,jump --out out || echo "FAILED $f"
+          done
+          ls -lh out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-anatomy
+          path: |
+            out/*.glb
+            params/*.json
+          if-no-files-found: error
