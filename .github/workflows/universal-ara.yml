@@ -120,12 +120,15 @@ jobs:
                           make_button(clip, func(): play_clip(player, clip))
               var shapes := {}
               for mesh in meshes:
-                  for i in range(mesh.get_blend_shape_count()):
-                      var n := String(mesh.get_blend_shape_name(i))
+                  if not mesh.mesh is ArrayMesh:
+                      continue
+                  var array_mesh := mesh.mesh as ArrayMesh
+                  for i in range(array_mesh.get_blend_shape_count()):
+                      var n := String(array_mesh.get_blend_shape_name(i))
                       shapes[n] = true
               label_text("Мимика: %d" % shapes.size())
               for n in shapes:
-                  make_slider(n, 0, 1, 0, func(v): set_shape(n, v))
+                  make_slider(String(n), 0, 1, 0, func(v): set_shape(String(n), v))
 
           func collect(node: Node):
               if node is MeshInstance3D:
