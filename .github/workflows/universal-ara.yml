@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      ARA3D_CACHE: ${{ runner.temp }}/ara-cache
+      ARA3D_CACHE: /tmp/life-ara-cache
     steps:
       - uses: actions/setup-node@v4
         with:
