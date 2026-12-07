@@ -1,0 +1,26 @@
+name: Angelina orbit source frames
+on:
+  push:
+    paths: ['.github/workflows/orbit_frames.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  frames:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Download original generated video
+        run: |
+          mkdir -p orbit
+          curl -fL --retry 2 'https://v3b.fal.media/files/b/0ab56d5e/gIFW5ZU9z91DtR_qkA6cZ_alligator.mp4' -o orbit/source.mp4
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          ffprobe -v error -show_streams -show_format -of json orbit/source.mp4 > orbit/video.json
+          mkdir orbit/frames
+          ffmpeg -hide_banner -loglevel error -i orbit/source.mp4 -map 0:v:0 -fps_mode passthrough -q:v 2 orbit/frames/%04d.jpg
+          ls orbit/frames | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Angelina-orbit-frames
+          path: orbit/
+          if-no-files-found: error
