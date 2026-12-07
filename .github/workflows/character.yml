@@ -1,0 +1,30 @@
+name: Character lab build
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/**'
+      - 'Life_character_135_Lite.zip'
+      - '.github/workflows/character.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install geometry dependencies
+        run: python -m pip install numpy scipy
+      - name: Rebuild and verify character
+        run: python tools/refine_character.py Life_character_135_Lite.zip Life_character_136_Lite.zip
+      - name: Upload test project
+        uses: actions/upload-artifact@v4
+        with:
+          name: Life-character-test
+          path: Life_character_136_Lite.zip
+          if-no-files-found: error
