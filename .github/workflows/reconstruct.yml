@@ -1,0 +1,103 @@
+name: New neural character reconstruction
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/reconstruct.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reconstruct:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_XET: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download reference images
+        run: |
+          mkdir -p "${{ runner.temp }}/refs"
+          curl --fail --location --retry 2 'https://v3b.fal.media/files/b/0ab56bff/O36vWASHHxyY3RlAWgcTT_upload.png' -o "${{ runner.temp }}/refs/turnaround.png"
+          curl --fail --location --retry 2 'https://v3b.fal.media/files/b/0ab56c02/hIUHz6t5cswDFAhytYkI8_1000223855.jpg' -o "${{ runner.temp }}/refs/original.jpg"
+      - name: Install open-source reconstruction engine (CPU)
+        run: |
+          git clone --depth 1 https://github.com/VAST-AI-Research/TripoSR.git "${{ runner.temp }}/TripoSR"
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'numpy<2' 'Pillow>=10.1,<12' omegaconf==2.3.0 einops==0.7.0 transformers==4.35.0 'huggingface-hub<1' trimesh==4.0.5 'rembg[cpu]==2.0.61' 'scikit-image<0.26' 'opencv-python-headless<4.12' imageio
+      - name: Reconstruct new geometry
+        working-directory: ${{ runner.temp }}/TripoSR
+        run: |
+          # skimage CPU marching cubes, same grid coordinates as the upstream helper.
+          cat > torchmcubes.py <<'PY'
+          import torch
+          from skimage.measure import marching_cubes as mc
+          def marching_cubes(field, threshold):
+              v, f, _, _ = mc(field.detach().cpu().numpy(), level=threshold, gradient_direction='descent')
+              return torch.from_numpy(v[:, ::-1].copy()).float(), torch.from_numpy(f.copy()).long()
+          PY
+          cat > reconstruct.py <<'PY'
+          import os, json
+          from pathlib import Path
+          import numpy as np
+          import cv2, torch, rembg, trimesh
+          from PIL import Image
+          from tsr.system import TSR
+          from tsr.utils import remove_background, resize_foreground
+          refs = Path(os.environ['RUNNER_TEMP']) / 'refs'
+          out = Path(os.environ['RUNNER_TEMP']) / 'reconstruction'
+          out.mkdir(exist_ok=True)
+          full = Image.open(refs/'turnaround.png').convert('RGB')
+          w,h = full.size
+          # Front-facing full-body view only; the two other views are comparison references.
+          front = np.array(full.crop((0,0,round(w*.35),h)))
+          original = np.array(Image.open(refs/'original.jpg').convert('RGB'))
+          # Align the original face to the full-body reference using three hand-marked landmarks.
+          src = np.float32([[274,310],[350,312],[318,377]]) * np.array([original.shape[1]/691,original.shape[0]/1536],np.float32)
+          dst = np.float32([[272,83],[316,84],[295,121]]) * np.array([w/1448,h/1086],np.float32)
+          M = cv2.getAffineTransform(src,dst)
+          warp = cv2.warpAffine(original,M,(front.shape[1],front.shape[0]))
+          mask = np.zeros(original.shape[:2],np.uint8)
+          polygon=np.array([[267,253],[307,234],[348,253],[371,296],[374,352],[365,399],[340,424],[307,432],[279,413],[257,382],[251,334]],float)
+          polygon *= np.array([original.shape[1]/691,original.shape[0]/1536])
+          cv2.fillConvexPoly(mask,polygon.astype(np.int32),255)
+          a = cv2.warpAffine(mask,M,(front.shape[1],front.shape[0])).astype(np.float32)/255
+          a = cv2.GaussianBlur(a,(0,0),2)*0.93
+          front = np.uint8(np.clip(front*(1-a[:,:,None])+warp*a[:,:,None],0,255))
+          Image.fromarray(front).save(out/'reference_front.png')
+          torch.set_num_threads(2)
+          torch.set_num_interop_threads(1)
+          image = remove_background(Image.fromarray(front),rembg.new_session('u2net'))
+          image = resize_foreground(image,0.88)
+          rgba = np.asarray(image).astype(np.float32)/255
+          rgb = rgba[:,:,:3]*rgba[:,:,3:4]+0.5*(1-rgba[:,:,3:4])
+          image = Image.fromarray((255*rgb).astype(np.uint8))
+          image.save(out/'network_input.png')
+          print('Initializing TripoSR pretrained network',flush=True)
+          model = TSR.from_pretrained('stabilityai/TripoSR',config_name='config.yaml',weight_name='model.ckpt').to('cpu').eval()
+          model.renderer.set_chunk_size(4096)
+          print('Neural inference',flush=True)
+          with torch.inference_mode():
+              scene = model([image],device='cpu')
+              # New geometry from neural density field, no old Angelina mesh used.
+              mesh = model.extract_mesh(scene,True,resolution=192)[0]
+          assert len(mesh.vertices)>1000 and len(mesh.faces)>1000 and np.isfinite(mesh.vertices).all()
+          mesh.fix_normals()
+          mesh.export(out/'Angelina_neural.glb')
+          check = trimesh.load(out/'Angelina_neural.glb',force='mesh')
+          assert len(check.faces)==len(mesh.faces)
+          (out/'report.json').write_text(json.dumps(dict(vertices=len(mesh.vertices),triangles=len(mesh.faces),watertight=bool(mesh.is_watertight),rigged=False,method='TripoSR CPU single-view neural reconstruction with face-aligned input'),indent=2))
+          print((out/'report.json').read_text(),flush=True)
+          PY
+          python -u reconstruct.py
+      - name: Upload new GLB
+        uses: actions/upload-artifact@v4
+        with:
+          name: Angelina-neural-reconstruction
+          path: ${{ runner.temp }}/reconstruction/
+          if-no-files-found: error
