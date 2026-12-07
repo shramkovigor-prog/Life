@@ -1,0 +1,17 @@
+name: Life Godot test binary
+on:
+  push:
+    paths: ['.github/workflows/life-godot-test-bin.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          curl -fL --retry 2 https://github.com/godotengine/godot-builds/releases/download/4.4.1-stable/Godot_v4.4.1-stable_linux.x86_64.zip -o godot.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: godot-test-binary
+          path: godot.zip
