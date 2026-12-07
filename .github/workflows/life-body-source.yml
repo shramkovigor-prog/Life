@@ -1,0 +1,26 @@
+name: Life anatomy source
+on:
+  push:
+    paths: ['.github/workflows/life-body-source.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: |
+          cat > human.json <<'JSON'
+          {"kind":"ara-character","version":1,"preset":"Athletic woman","params":{"name":"AnatomySource","rig":"full","faceBones":true,"faceShapes":true,"speechShapes":true,"tongue":true,"detail":"high","hair":"long01","eyes":"darkbrown","expression":"neutral","restPose":"A","makeup":0,"attractiveness":0.7,"outfit":"none","top":"none","bottom":"resort_shorts","underwear":true}}
+          JSON
+          npx -y ara3d@0.24.0 export --params human.json --detail high --formats glb --no-animations --out out
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anatomy-source
+          path: out/*.glb
+          if-no-files-found: error
