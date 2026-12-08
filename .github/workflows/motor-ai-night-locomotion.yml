@@ -1,0 +1,52 @@
+name: Angelina - overnight locomotion course
+on:
+  push:
+    branches: [motor-ai-night-locomotion]
+    paths: ['.github/workflows/motor-ai-night-locomotion.yml', 'feedback_train/night_locomotion.py']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: angelina-overnight-locomotion
+  cancel-in-progress: false
+jobs:
+  locomotion:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-lift-mirror
+          run-id: 48133339366
+          github-token: ${{ github.token }}
+          path: mirror
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-staged-support
+          run-id: 48130752390
+          github-token: ${{ github.token }}
+          path: staged
+      - run: |
+          python -m py_compile feedback_train/night_locomotion.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - name: Check the existing checkpoint and all three tasks without training
+        run: python -u feedback_train/night_locomotion.py mirror/lift_policy.zip staged/angelina.xml --smoke
+      - name: Train landing, consecutive walking and conditional running
+        run: python -u feedback_train/night_locomotion.py mirror/lift_policy.zip staged/angelina.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-night-locomotion
+          path: night_results/
+          if-no-files-found: ignore
+          retention-days: 14
