@@ -1,0 +1,36 @@
+name: Angelina - direct reinforcement learning
+on:
+  push:
+    branches: [motor-ai-cloud-lab]
+    paths: ['.github/workflows/motor-ai-ppo.yml', 'cloud_rl/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ppo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU physics and learning
+        run: |
+          python -m pip install numpy==1.26.4 mujoco==3.2.7
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install gymnasium==1.0.0 stable-baselines3==2.5.0
+      - name: Learn directly from physical outcomes
+        run: python -u cloud_rl/train_ppo.py
+      - name: Save checkpoints and test measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: angelina-ppo-results
+          path: rl_results/
+          if-no-files-found: ignore
+          retention-days: 14
