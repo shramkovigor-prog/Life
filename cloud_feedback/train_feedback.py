@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import mujoco as mj
 import torch
+from support_geometry import foot_support_center
 from torch import nn
 
 torch.set_num_threads(2)
@@ -159,12 +160,8 @@ def support(data):
         if floor in (c.geom1,c.geom2) and (c.geom1 in foot_geoms or c.geom2 in foot_geoms):
             pts.append(c.pos[:2].copy())
     centers=data.geom_xpos[foot_geoms,:2]
-    center=centers.mean(0)
-    # Use both feet geometric footprints as a target, and actual contact count as a sensor.
-    # Foot rotations are included in prediction through the full contact simulation.
-    if pts:
-        points=np.asarray(pts)
-        center=.75*center+.25*(points.min(0)+points.max(0))*.5
+    # A lifted foot is not part of the support region.
+    center=foot_support_center(centers, pts)
     capture=com[:2]+vel[:2]/np.sqrt(9.81/max(com[2],.25))
     return com,vel,center,capture,len(pts)
 def obs(data,z):
