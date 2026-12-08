@@ -1,0 +1,143 @@
+name: Angelina - teach stable contact before recovery
+on:
+  push:
+    branches: [motor-ai-night-precontact]
+    paths: ['.github/workflows/motor-ai-night-precontact.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-locomotion
+          run-id: 48138020710
+          github-token: ${{github.token}}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-lift-mirror
+          run-id: 48133339366
+          github-token: ${{github.token}}
+          path: lift
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-support-v3
+          run-id: 48151815812
+          github-token: ${{github.token}}
+          path: warm
+      - run: |
+          cat > feedback_train/night_precontact.py <<'PY'
+          """Learn to approach contact states that the frozen recovery can actually balance."""
+          from functools import partial
+          from pathlib import Path
+          import json
+          import torch
+          from stable_baselines3 import PPO
+          from stable_baselines3.common.callbacks import BaseCallback
+          from stable_baselines3.common.vec_env import SubprocVecEnv
+          from night_recovery import Recovery, assess, brief, rank, VAL, TEST
+          from night_locomotion import Course, FrozenLift
+          
+          class LandingAware(Recovery):
+           def __init__(self, xml, guide, recovery):
+              super().__init__(xml, guide, [], True)
+              self.recovery = recovery
+              self.difficulty = 1.
+          
+           def reset(self, *, seed=None, options=None):
+              return Course.reset(self, seed=seed, options=options)
+          
+           def step(self, act):
+              obs,reward,done,cut,info=Course.step(self,act)
+              if done or cut or not self.goal_mark:
+                  return obs,reward,done,cut,info
+              sample={"base":self.base.copy()}
+              obs=self.arm(sample)
+              self.training_mode=False
+              try:
+                  for _ in range(111):
+                      obs,_,end,timeout,result=Recovery.step(self,self.recovery(obs))
+                      if end or timeout: break
+              finally:
+                  self.training_mode=True
+              bonus=(11. if result["success"] else -3. if result["status"]=="fall" else -1.)
+              bonus+=3.*min(result["hold_s"]/.60,1.)
+              return obs,reward+bonus,True,False,dict(info,recovery=result)
+          
+          class KeepBest(BaseCallback):
+           def __init__(self,xml,guide,recovery,path,baseline):
+              super().__init__()
+              self.xml,self.guide,self.recovery,self.path=xml,guide,recovery,path
+              self.best=rank(baseline)
+              self.next=0
+          
+           def _on_step(self): return True
+          
+           def _on_rollout_start(self):
+              if self.num_timesteps>=self.next:
+                  self.next=self.num_timesteps+32768
+                  self.check()
+          
+           def check(self):
+              v=assess(self.xml,self.guide,self.model,self.recovery,[],VAL)
+              print("APPROACH_PROGRESS",self.num_timesteps,json.dumps(brief(v)),flush=True)
+              if rank(v)>self.best:
+                  self.best=rank(v)
+                  self.model.save(self.path)
+          
+          def main():
+           torch.set_num_threads(1)
+           xml=Path("warm/angelina.xml").read_text()
+           guide=FrozenLift(PPO.load("lift/lift_policy.zip",device="cpu"))
+           recovery=FrozenLift(PPO.load("warm/recovery.zip",device="cpu"))
+           old=PPO.load("previous/place_retained_policy.zip",device="cpu")
+           v=assess(xml,guide,old,recovery,[],VAL)
+           old_holdout=assess(xml,guide,old,recovery,[],TEST)
+           print("APPROACH_BASELINE",json.dumps(brief(old_holdout)),flush=True)
+           out=Path("approach_results")
+           out.mkdir(exist_ok=True)
+           old.save(out/"approach.zip")
+           env=SubprocVecEnv([partial(LandingAware,xml,guide,recovery) for _ in range(4)],start_method="spawn")
+           try:
+              check=KeepBest(xml,guide,recovery,out/"approach.zip",v)
+              net=PPO.load("previous/place_retained_policy.zip",env=env,device="cpu",custom_objects={"learning_rate":8e-5})
+              net.set_random_seed(618245)
+              net.learn(393216,callback=check,reset_num_timesteps=True)
+              check.check()
+           finally:
+              env.close()
+           trained=PPO.load(out/"approach.zip",device="cpu")
+           q=assess(xml,guide,trained,recovery,[],TEST,trace=True)
+           walk=None
+           if q["success"]>=75 and min(q["left"],q["right"])>=35:
+              walk=assess(xml,guide,trained,recovery,[],TEST,4,trace=True)
+           (out/"report.json").write_text(json.dumps({"baseline":old_holdout,"single_step":q,"four_steps":walk},indent=2)+"\n")
+           print("APPROACH_FINAL",json.dumps({"baseline":brief(old_holdout),"single_step":brief(q),"four_steps":brief(walk) if walk else None}),flush=True)
+          
+          if __name__=="__main__":
+           main()
+          PY
+          python -m py_compile feedback_train/night_precontact.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - run: python -u feedback_train/night_precontact.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-night-precontact
+          path: approach_results/
+          if-no-files-found: ignore
+          retention-days: 14
