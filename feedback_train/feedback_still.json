@@ -1,0 +1,13 @@
+{
+  "upright": 1.7,
+  "feet_on_floor": 0.4,
+  "height": 0.45,
+  "drift": 4.0,
+  "base_speed": 0.35,
+  "effort": 0.075,
+  "jerk": 0.12,
+  "joint_deviation": 0.24,
+  "foot_travel": 8.0,
+  "capture": 5.5,
+  "fall": 5.0
+}
