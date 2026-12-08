@@ -1,0 +1,29 @@
+name: Angelina - verify the exported Godot body
+on:
+  push:
+    branches: [motor-ai-godot-rig]
+    paths: ['.github/workflows/motor-ai-validate-godot-rig.yml', 'motor_cloud_support/**']
+
+permissions:
+  contents: read
+jobs:
+  check-body:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install mujoco==3.3.7
+      - name: Verify joints and floor contact
+        run: |
+          set -eo pipefail
+          python motor_cloud_support/mujoco_rig.py motor_cloud_support/rig.json --xml angelina.xml | tee rig-report.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: angelina-godot-physics
+          path: |
+            angelina.xml
+            rig-report.json
+          retention-days: 14
