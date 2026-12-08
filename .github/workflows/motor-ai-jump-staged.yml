@@ -1,0 +1,49 @@
+name: Angelina - staged jump with measured impulse
+on:
+  push:
+    branches: [motor-ai-jump-staged]
+    paths: ['.github/workflows/motor-ai-jump-staged.yml', 'feedback_train/train_jump_staged.py']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  jump:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-in-place
+          run-id: 48121018181
+          github-token: ${{ github.token }}
+          path: stand
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-jump
+          run-id: 48137793164
+          github-token: ${{ github.token }}
+          path: crouch
+      - run: |
+          python -m py_compile feedback_train/train_jump_staged.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - name: Verify checkpoint and simulate crouching
+        run: python -u feedback_train/train_jump_staged.py stand/balance_policy.zip crouch/jump_policy.json --smoke
+      - name: Learn actual upward impulse and stabilize landing
+        run: python -u feedback_train/train_jump_staged.py stand/balance_policy.zip crouch/jump_policy.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-jump-staged
+          path: jump_results/
+          if-no-files-found: ignore
+          retention-days: 14
