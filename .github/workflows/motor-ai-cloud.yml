@@ -1,0 +1,94 @@
+name: Life Motor AI - cloud physics verification
+on:
+  push:
+    branches: [motor-ai-cloud-lab]
+    paths: ['.github/workflows/motor-ai-cloud.yml', 'motor_ai_cloud/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  physics-learning:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU physics and learning packages
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy==1.26.4 mujoco==3.2.7
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+      - name: Install Godot 4.4.1
+        run: |
+          curl -fL --retry 3 -o /tmp/godot.zip https://github.com/godotengine/godot-builds/releases/download/4.4.1-stable/Godot_v4.4.1-stable_linux.x86_64.zip
+          unzip -q /tmp/godot.zip -d /tmp/life-godot
+          /tmp/life-godot/Godot_v4.4.1-stable_linux.x86_64 --headless --version
+      - name: Train and verify inverse dynamics
+        run: |
+          mkdir -p motor_ai_results
+          python - <<'PY'
+          import json, numpy as np, torch, mujoco
+          from torch import nn
+          torch.set_num_threads(2)
+          torch.manual_seed(42)
+          rng = np.random.default_rng(42)
+          xml = """<mujoco model="Life two-joint diagnostic">
+          <option timestep="0.002" gravity="0 0 -9.81"/>
+          <worldbody>
+          <body pos="0 0 1.2"><joint name="shoulder" axis="0 1 0" damping="0.1" range="-90 90"/>
+          <geom type="capsule" fromto="0 0 0 0 0 -0.32" size="0.045" mass="1.8"/>
+          <body pos="0 0 -0.32"><joint name="elbow" axis="0 1 0" damping="0.08" range="-5 135"/>
+          <geom type="capsule" fromto="0 0 0 0 0 -0.27" size="0.035" mass="1.65"/>
+          </body></body>
+          </worldbody><actuator><motor joint="shoulder" gear="1"/><motor joint="elbow" gear="1"/></actuator>
+          </mujoco>"""
+          model = mujoco.MjModel.from_xml_string(xml)
+          data = mujoco.MjData(model)
+          count = 12000
+          x = rng.uniform([-1.2,0,-3,-3,-12,-12],[1.2,2,3,3,12,12],size=(count,6))
+          y = np.empty((count,2))
+          for i,row in enumerate(x):
+              data.qpos[:] = row[:2]
+              data.qvel[:] = row[2:4]
+              data.qacc[:] = row[4:]
+              mujoco.mj_inverse(model,data)
+              y[i] = data.qfrc_inverse
+          def t(a): return torch.tensor(a,dtype=torch.float32)
+          tx,ty=t(x[:10000]),t(y[:10000])
+          vx,vy=t(x[10000:]),t(y[10000:])
+          mean,std=tx.mean(0),tx.std(0).clamp_min(1e-5)
+          ym,ys=ty.mean(0),ty.std(0).clamp_min(1e-5)
+          net=nn.Sequential(nn.Linear(6,64),nn.Tanh(),nn.Linear(64,64),nn.Tanh(),nn.Linear(64,2))
+          opt=torch.optim.Adam(net.parameters(),lr=0.002)
+          def predict(a): return net((a-mean)/std)*ys+ym
+          def rmse(a,b): return float((a-b).square().mean().sqrt().detach())
+          before=rmse(predict(vx),vy)
+          for epoch in range(80):
+              for idx in torch.randperm(len(tx)).split(256):
+                  loss=(net((tx[idx]-mean)/std)-(ty[idx]-ym)/ys).square().mean()
+                  opt.zero_grad(); loss.backward(); opt.step()
+          after=rmse(predict(vx),vy)
+          # Independent forward dynamics test: apply predicted torque to held-out states.
+          errors=[]
+          with torch.no_grad(): pred=predict(vx[:500]).numpy()
+          for row,force in zip(x[10000:10500],pred):
+              data.qpos[:]=row[:2]; data.qvel[:]=row[2:4]
+              data.ctrl[:]=force; mujoco.mj_forward(model,data)
+              errors.append((data.qacc-row[4:])**2)
+          report=dict(scope="fixed-base two-joint arm diagnostic; not full-body Angelina",mujoco=mujoco.__version__,torch=torch.__version__,training_samples=10000,holdout_samples=2000,initial_torque_rmse_Nm=before,trained_torque_rmse_Nm=after,forward_acceleration_rmse_rad_s2=float(np.sqrt(np.mean(errors))))
+          print(json.dumps(report,indent=2))
+          with open("motor_ai_results/report.json","w") as f: json.dump(report,f,indent=2)
+          with open("motor_ai_results/arm.xml","w") as f: f.write(xml)
+          torch.save(dict(weights=net.state_dict(),input_mean=mean,input_std=std,output_mean=ym,output_std=ys),"motor_ai_results/arm_inverse_dynamics.pt")
+          assert np.isfinite(after) and after < before*0.5, report
+          PY
+      - name: Upload measured results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: motor-ai-physics-results
+          path: motor_ai_results/
+          if-no-files-found: ignore
+          retention-days: 7
