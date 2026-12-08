@@ -1,0 +1,64 @@
+name: Angelina - automatic next development
+on:
+  push:
+    branches: [motor-ai-auto-development]
+    paths: ['.github/workflows/motor-ai-auto-development.yml', 'feedback_train/auto_develop.py']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: angelina-after-48130752390
+  cancel-in-progress: false
+jobs:
+  next-skill:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare the next trainer ahead of time
+        run: |
+          python -m py_compile feedback_train/auto_develop.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - name: Wait for the previous verified test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          status=""
+          for check in $(seq 1 150); do
+            status=$(gh api repos/"$GITHUB_REPOSITORY"/actions/runs/48130752390 --jq '.status' || true)
+            if [ "$status" = completed ]; then break; fi
+            sleep 10
+          done
+          test "$status" = completed
+          test "$(gh api repos/"$GITHUB_REPOSITORY"/actions/runs/48130752390 --jq '.conclusion')" = success
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-staged-support
+          run-id: 48130752390
+          github-token: ${{ github.token }}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-weight-shift
+          run-id: 48128855305
+          github-token: ${{ github.token }}
+          path: original
+      - name: Continue the next eligible skill
+        run: python -u feedback_train/auto_develop.py previous original
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-next-development
+          path: develop_results/
+          if-no-files-found: ignore
+          retention-days: 14
