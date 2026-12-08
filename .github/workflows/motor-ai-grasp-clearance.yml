@@ -1,0 +1,58 @@
+name: Life - avoid physical tabletop contacts during grasp
+on:
+  push:
+    branches: [motor-ai-grasp-clearance]
+    paths: ['object_skill/**', '.github/workflows/motor-ai-grasp-clearance.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  free-base:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-in-place
+          run-id: 48121018181
+          github-token: ${{ github.token }}
+          path: standing
+      - run: |
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("object_skill/whole_body_grasp.py")
+          s=p.read_text()
+          edits=[
+           ("        if mask:\n", "        if mask and phase>0:\n"),
+           ("        if phase==0 and t>=.22:\n            phase=1;phase_start=t\n", "        if phase==0 and t>=begin:\n            point0=d.site_xpos[site].copy()\n            pre=point0.copy(); pre[1]=estimate[1]+.145; pre[2]=-.030\n            cache=d.qpos[qa].copy()\n            phase=1;phase_start=t\n            handoff=t\n"),
+           ("    phase=0; phase_start=0.; contact_time=0.; settled=None", "    phase=0; phase_start=0.; contact_time=0.; settled=None; handoff=None"),
+           ("        d.ctrl[env.arm]=desired", "        blend=0. if handoff is None else smooth((t-handoff)/.66)\n        d.ctrl[env.arm]=(1.-blend)*d.ctrl[env.arm]+blend*desired"),
+          ]
+          edits += [
+           ("        if target is not None and i%5==0:", "        if target is not None and i%2==0:"),
+           ("            cache,weak=ik(m,helper,site,qa,va,al,ah,target,cache,arm_orient)",
+            "            if phase>=3 and clearance<.020:\n                target[1]+=.6*(.020-clearance)\n            for _ in range(3):\n                cache,weak=ik(m,helper,site,qa,va,al,ah,target,cache,arm_orient)\n                helper.qpos[qa]=cache\n                mj.mj_forward(m,helper)\n                gap=min(helper.geom_xpos[g,1]-np.dot(np.abs(helper.geom_xmat[g].reshape(3,3)[1]),m.geom_size[g]) for g in fingers)-top\n                if gap>=.012: break\n                target[1]+=min(.035,.014-gap)"),
+          ]
+          for old,new in edits:
+           assert s.count(old)==1,old
+           s=s.replace(old,new)
+          p.with_name("whole_body_handoff.py").write_text(s)
+          PY
+          python -m py_compile object_skill/whole_body_handoff.py
+          python -u object_skill/whole_body_handoff.py standing
+      - uses: actions/upload-artifact@v4
+        with:
+          name: life-whole-body-grasp-clearance
+          path: whole_grasp_results/
+          retention-days: 14
