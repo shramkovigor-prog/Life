@@ -1,0 +1,94 @@
+name: Life - learn a standing balance residual during grasp
+on:
+  push:
+    branches: [motor-ai-grasp-residual]
+    paths: ['object_skill/**', '.github/workflows/motor-ai-grasp-residual.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  free-base:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-in-place
+          run-id: 48121018181
+          github-token: ${{ github.token }}
+          path: standing
+      - run: |
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("object_skill/whole_body_grasp.py")
+          s=p.read_text()
+          edits=[
+           ("        if mask:\n", "        if mask and phase>0:\n"),
+           ("        if phase==0 and t>=.22:\n            phase=1;phase_start=t\n", "        if phase==0 and t>=begin:\n            point0=d.site_xpos[site].copy()\n            pre=point0.copy(); pre[1]=estimate[1]+.145; pre[2]=-.030\n            cache=d.qpos[qa].copy()\n            phase=1;phase_start=t\n            handoff=t\n"),
+           ("    phase=0; phase_start=0.; contact_time=0.; settled=None", "    phase=0; phase_start=0.; contact_time=0.; settled=None; handoff=None"),
+           ("        d.ctrl[env.arm]=desired", "        blend=0. if handoff is None else smooth((t-handoff)/.66)\n        d.ctrl[env.arm]=(1.-blend)*d.ctrl[env.arm]+blend*desired"),
+          ]
+          training = """
+          def tune_residual(xml,rig,ppo,mode,out):
+              global RESIDUAL
+              rng=np.random.default_rng(86114)
+              valid=tuple(range(6830,6838))
+              def score(seeds):
+                  q=[play(xml,rig,ppo,i,mode) for i in seeds]
+                  return float(np.mean([25*r['success']+4*r['touched_both']+8*r['hold_s']+
+                    2*min(1.,r['max_lift_m']/.06)+.6*r['phase_reached']+
+                    .35*min(5.,r['elapsed_s'])-1.5*r['foot_drift_m'] for r in q]))
+              best=score(valid); first=best
+              champion=np.zeros(12); mean=champion.copy(); sd=np.full(12,.55)
+              for g in range(15):
+                  samples=rng.normal(size=(7,12))
+                  candidates=np.vstack([champion,np.clip(mean+np.vstack((samples,-samples))*sd,-1.8,1.8)])
+                  seeds=tuple(range(6600+3*g,6603+3*g))
+                  scores=[]
+                  for RESIDUAL in candidates:
+                      scores.append(score(seeds))
+                  elite=np.argsort(scores)[-4:]
+                  RESIDUAL=candidates[elite[-1]].copy()
+                  check=score(valid)
+                  if check>best:
+                      best=check;champion=RESIDUAL.copy()
+                  mean=.3*mean+.7*candidates[elite].mean(axis=0)
+                  sd=np.maximum(.12,.55*sd+.45*candidates[elite].std(axis=0))
+              RESIDUAL=champion
+              result={"validation_before":first,"validation_after":best,"gains":champion.tolist()}
+              (out/"learned_residual.json").write_text(json.dumps(result,indent=2))
+              print("GRASP_RESIDUAL",json.dumps(result),flush=True)
+          """
+          edits += [
+           ("ARM_TUNED=(", "RESIDUAL=np.zeros(12)\nARM_TUNED=("),
+           ("    cap=m.actuator_gear[env.arm,0]",
+            "    cap=m.actuator_gear[env.arm,0]\n    pelvis=m.body('Pelvis').id\n    supports=d.subtree_com[pelvis,[0,2]].copy()\n    joints={m.joint(j).name:i for i,j in enumerate(env.hinges)}\n    residual_map=[[joints[n] for n in group] for group in [('FootL_x','FootR_x'),('ThighL_x','ThighR_x'),('LowerTorso_x','Chest_x'),('FootL_z','FootR_z'),('ThighL_z','ThighR_z'),('LowerTorso_z','Chest_z')]]"),
+           ("        close=target_close*",
+            "        if blend>0. and control:\n            ex,ez=np.clip((d.subtree_com[pelvis,[0,2]]-supports)*14.,-1.,1.)\n            vx,vz=np.clip(d.qvel[[0,2]]*1.4,-1.,1.)\n            items=np.array([[ez,vz]]*3+[[ex,vx]]*3)\n            adjustments=.28*blend*np.tanh(np.sum(RESIDUAL.reshape(6,2)*items,axis=1))\n            for idx,delta in zip(residual_map,adjustments):\n                d.ctrl[idx]=np.clip(d.ctrl[idx]+delta,-1.,1.)\n        close=target_close*"),
+           ("def main():",training+"\n\ndef main():"),
+           ("    full=measure(xml,rig,ppo,fresh,mode,True,True)", "    baseline=measure(xml,rig,ppo,fresh,mode,True,True)\n    tune_residual(xml,rig,ppo,mode,q.out)\n    full=measure(xml,rig,ppo,fresh,mode,True,True)"),
+           ('"main":full,"balance_off"', '"main":full,"baseline":baseline,"balance_off"'),
+          ]
+          for old,new in edits:
+           assert s.count(old)==1,old
+           s=s.replace(old,new)
+          p.with_name("whole_body_handoff.py").write_text(s)
+          PY
+          python -m py_compile object_skill/whole_body_handoff.py
+          python -u object_skill/whole_body_handoff.py standing
+      - uses: actions/upload-artifact@v4
+        with:
+          name: life-whole-body-grasp-residual
+          path: whole_grasp_results/
+          retention-days: 14
