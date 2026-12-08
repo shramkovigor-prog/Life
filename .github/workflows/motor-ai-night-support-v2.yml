@@ -1,0 +1,80 @@
+name: Angelina - warm start and smooth support margin
+on:
+  push:
+    branches: [motor-ai-night-support-v2]
+    paths: ['.github/workflows/motor-ai-night-support-v2.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-locomotion
+          run-id: 48138020710
+          github-token: ${{github.token}}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-capsule-axis-audit
+          run-id: 48138445272
+          github-token: ${{github.token}}
+          path: corrected
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-in-place
+          run-id: 48121018181
+          github-token: ${{github.token}}
+          path: standing
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-lift-mirror
+          run-id: 48133339366
+          github-token: ${{github.token}}
+          path: lift
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-landing
+          run-id: 48140603770
+          github-token: ${{github.token}}
+          path: warm
+      - run: |
+          python - <<'PY'
+          from pathlib import Path
+          base=Path('feedback_train/night_recovery.py')
+          script=base.read_text()
+          edits=[
+              ('first.graft_actor(standing,agent)', 'agent=PPO.load("warm/recovery.zip",env=env,device="cpu",custom_objects={"learning_rate":9e-5}); agent.set_random_seed(498055)'),
+              ('min(1.,self.num_timesteps/200000.)','min(1.,.40+self.num_timesteps/320000.)'),
+              ('        reward=.9*','        if self.training_mode:\n            load_margin=float(np.clip(force.min()/.10,0.,1.))\n            target_error=float(np.linalg.norm(move))\n            score+=.65*load_margin-1.6*target_error\n        reward=.9*'),
+              ('agent.learn(380928,callback=callback)','agent.learn(524288,callback=callback,reset_num_timesteps=True)'),
+          ]
+          for old,new in edits:
+              assert script.count(old)==1,old
+              script=script.replace(old,new)
+          base.with_name('night_support_v2.py').write_text(script)
+          PY
+          python -m py_compile feedback_train/night_support_v2.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - name: Recover stability after observed foot placement
+        run: python -u feedback_train/night_support_v2.py corrected/angelina_capsule_corrected.xml previous standing/balance_policy.zip lift/lift_policy.zip
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-night-support-v2
+          path: landing_results/
+          if-no-files-found: ignore
+          retention-days: 14
