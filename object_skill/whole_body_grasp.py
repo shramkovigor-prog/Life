@@ -36,7 +36,7 @@ def scene(standing_xml,rig,width,depth,mass,friction,top,center):
     # The table is collidable; any body/table contact is a gate failure.
     floor=world.find("geom[@name='ground']")
     floor.set("conaffinity","18")
-    node(world,"geom",name="table",type="box",pos=vec([center[0],top-.03,center[2]-.04]),size=".166 .03 .127",
+    node(world,"geom",name="table",type="box",pos=vec([center[0],top-.018,center[2]]),size=".067 .018 .066",
          friction="1 .01 .001",contype=4,conaffinity=26)
     obj=node(world,"body",name="object",pos=vec(center))
     node(obj,"freejoint",name="payload")
@@ -92,7 +92,7 @@ def play(standing_xml,rig,policy,seed,mode,control=True,grip=True,record=False):
     wx,wz,mass,mu=rng.uniform([.040,.039,.045,.49],[.056,.054,.164,.84])
     top=TOP+rng.uniform(-.008,.008)
     center=np.array([rng.uniform(.294,.343),top+.026,rng.uniform(-.223,-.192)])
-    estimate=center+rng.normal(0,[.0016,0,.0016]); estimate[1]=top+.030
+    estimate=center+rng.normal(0,[.0016,0,.0016]); estimate[1]=top+.043
     xml=scene(standing_xml,rig,wx,wz,mass,mu,top,center)
     env=Body(xml);env.reset_body(seed)
     d,m=env.state,env.model
@@ -155,16 +155,16 @@ def play(standing_xml,rig,policy,seed,mode,control=True,grip=True,record=False):
             reason="fell";break
         if max_foot>.08 or max_drift>.15:
             reason="left_stance";break
-        touch=set(); on_table=False; brace=False
+        touch=set(); on_table=False; brace=None
         for c in d.contact:
             pair={c.geom1,c.geom2}
             if bid in pair:
                 touch|=pair&fingers
                 if table in pair:on_table=True
             elif table in pair:
-                brace=True
+                brace=m.geom(next(iter(pair-{table}))).name
         if brace:
-            reason="braced_on_table";break
+            reason="braced_on_table_"+brace;break
         p=d.xpos[oid].copy()
         max_lift=max(max_lift,float(p[1]-top-.025))
         touched=touched or len(touch)==2
@@ -180,7 +180,7 @@ def play(standing_xml,rig,policy,seed,mode,control=True,grip=True,record=False):
         reason="success" if best_hold>=.50 else "no_bilateral_contact" if not touched else "released_or_low"
     return {"success":stable and best_hold>=.5,"upright_to_end":stable,"touched_both":touched,
             "hold_s":best_hold,"max_lift_m":max_lift,"foot_drift_m":max_foot,"pelvis_drift_m":max_drift,
-            "ik_last_error_m":weak,"reason":reason,"trace":traces,"xml":xml if record else ""}
+            "elapsed_s":float(t),"ik_last_error_m":weak,"reason":reason,"trace":traces,"xml":xml if record else ""}
 
 
 def measure(standing_xml,rig,ppo,seeds,mode,control=True,grip=True):
