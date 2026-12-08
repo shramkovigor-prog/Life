@@ -1,0 +1,59 @@
+name: Angelina - learn stable support after landing
+on:
+  push:
+    branches: [motor-ai-night-landing]
+    paths: ['.github/workflows/motor-ai-night-landing.yml','feedback_train/night_recovery.py']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-locomotion
+          run-id: 48138020710
+          github-token: ${{github.token}}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-capsule-axis-audit
+          run-id: 48138445272
+          github-token: ${{github.token}}
+          path: corrected
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-in-place
+          run-id: 48121018181
+          github-token: ${{github.token}}
+          path: standing
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-lift-mirror
+          run-id: 48133339366
+          github-token: ${{github.token}}
+          path: lift
+      - run: |
+          python -m py_compile feedback_train/night_recovery.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - name: Recover stability after observed foot placement
+        run: python -u feedback_train/night_recovery.py corrected/angelina_capsule_corrected.xml previous standing/balance_policy.zip lift/lift_policy.zip
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-night-landing
+          path: landing_results/
+          if-no-files-found: ignore
+          retention-days: 14
