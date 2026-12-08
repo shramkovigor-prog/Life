@@ -106,43 +106,56 @@ def play(standing_xml,rig,policy,seed,mode,control=True,grip=True,record=False):
     point0=d.site_xpos[site].copy()
     cache=q0.copy(); weak=0.; max_foot=0.; max_drift=0.; max_lift=0.; hold=0.; best_hold=0.
     touched=False; reason="timeout"; stable=False; traces=[]
-    close_t=begin+1.56*pace
-    raise_t=close_t+ARM_TUNED[1]+.06
-    settle=raise_t+ARM_TUNED[2]+.22
-    end=settle+.66
+    phase=0; phase_start=0.; contact_time=0.; settled=None
     target_close=np.clip(.042-wx/2+ARM_TUNED[0],0,.034)
+    pre=point0.copy();pre[1]=estimate[1]+.145;pre[2]=-.030
+    high=estimate+np.array([0,.115,0])
+    bottom=lambda g: d.geom_xpos[g,1]-np.dot(np.abs(d.geom_xmat[g].reshape(3,3)[1]),m.geom_size[g])
+    end=5.25
     for i in range(round(end/.02)):
         t=i*.02
         feet,hit=env._contacts()
         obs=env._observe(feet)
-        if t>=begin and mask:
-            # Supply the rest-of-body controller a neutral arm-angle proxy while
-            # preserving real pelvis/foot/COM measurements.
+        if mask:
+            # Neutral proxy for manually controlled joints; COM, feet, and pelvis are measured.
             for offset in (22,61,100): obs[offset+env.arm]=0.
         a=policy.predict(obs,deterministic=True)[0] if control else np.zeros(CAP)
         d.ctrl[:CAP]=stand.ACTION_SCALE*np.clip(a,-1,1)
-        if begin-.021<t<begin+.021: point0=d.site_xpos[site].copy(); cache=d.qpos[qa].copy()
-        if t>=begin:
-            u=(t-begin)/pace
-            high=estimate+np.array([0,.103,.008])
-            pre=point0.copy(); pre[1]=max(.92,point0[1]+.085)
-            if u<.45:
-                target=point0+(pre-point0)*smooth(u/.45)
-            elif u<1.02:
-                target=pre+(high-pre)*smooth((u-.45)/.57)
-            elif t<raise_t:
-                target=high+(estimate-high)*smooth((u-1.02)/.52)
-            else:
-                target=estimate+np.array([0,.09*smooth((t-raise_t)/ARM_TUNED[2]),0])
-            if i%5==0:
-                helper.qpos[:]=d.qpos
-                cache,weak=ik(m,helper,site,qa,va,al,ah,target,cache,orientation)
-            kp=np.array([112.,75.,85.,103.,70.,44.,35.,38.])
-            kd=2.2*np.sqrt(kp/30.)
-            desired=np.clip((kp*(cache-d.qpos[qa])-kd*d.qvel[va]+d.qfrc_bias[va])/cap,-1,1)
-            blend=smooth((t-begin)/.25)
-            d.ctrl[env.arm]=(1-blend)*d.ctrl[env.arm]+blend*desired
-        close=target_close*smooth((t-close_t)/.12) if grip else 0.
+        if phase==0 and t>=.22:
+            phase=1;phase_start=t
+        dt=t-phase_start
+        palm=d.site_xpos[site].copy()
+        clearance=min(bottom(g) for g in fingers)-top
+        if phase==1 and dt>=.37 and clearance>.045:
+            phase=2;phase_start=t;dt=0.
+        if phase==2 and dt>=.35 and np.linalg.norm((palm-estimate)[[0,2]])<.047:
+            phase=3;phase_start=t;dt=0.
+        if phase==3 and dt>=.30 and np.linalg.norm(palm-estimate)<.033:
+            phase=4;phase_start=t;dt=0.
+        if phase==4 and contact_time>=.06:
+            phase=5;phase_start=t;dt=0.
+        if phase==5 and settled is None and dt>=ARM_TUNED[2]+.17:
+            settled=t
+        target=None
+        if phase==1:
+            target=point0+(pre-point0)*smooth(dt/(.72*pace))
+        elif phase==2:
+            target=pre+(high-pre)*smooth(dt/(.56*pace))
+        elif phase in (3,4):
+            target=high+(estimate-high)*smooth(dt/(.64*pace)) if phase==3 else estimate.copy()
+            if clearance<.012:
+                target[1]+=.009
+        elif phase==5:
+            target=estimate+np.array([0,.096*smooth(dt/ARM_TUNED[2]),0])
+        if target is not None and i%5==0:
+            helper.qpos[:]=d.qpos
+            arm_orient=max(.045,orientation) if phase<3 else max(.095,orientation)
+            cache,weak=ik(m,helper,site,qa,va,al,ah,target,cache,arm_orient)
+        kp=np.array([112.,75.,85.,103.,70.,44.,35.,38.])
+        kd=2.2*np.sqrt(kp/30.)
+        desired=np.clip((kp*(cache-d.qpos[qa])-kd*d.qvel[va]+d.qfrc_bias[va])/cap,-1,1)
+        d.ctrl[env.arm]=desired
+        close=target_close*(smooth(dt/.12) if phase==4 else 1.) if grip and phase>=4 else 0.
         d.ctrl[-2:]=close
         env.previous[:]=np.clip(d.ctrl[:CAP]/stand.ACTION_SCALE,-1,1)
         mj.mj_step(m,d,nstep=5)
@@ -168,19 +181,22 @@ def play(standing_xml,rig,policy,seed,mode,control=True,grip=True,record=False):
         p=d.xpos[oid].copy()
         max_lift=max(max_lift,float(p[1]-top-.025))
         touched=touched or len(touch)==2
-        if t>=settle:
+        contact_time=contact_time+.02 if len(touch)==2 else 0.
+        if settled is not None:
             ok=len(touch)==2 and not on_table and p[1]>=top+.080 and np.linalg.norm(p[[0,2]]-center[[0,2]])<.10
             hold=hold+.02 if ok else 0.
             best_hold=max(hold,best_hold)
+        if best_hold>=.54:
+            stable=True;reason="success";break
         if record:
             traces.append({"t":float(t),"qpos":d.qpos.tolist(),"object":p.tolist(),
-                           "site":d.site_xpos[site].tolist(),"actual_bilateral_contact":len(touch)==2})
+                           "site":d.site_xpos[site].tolist(),"phase":phase,"actual_bilateral_contact":len(touch)==2})
     else:
         stable=True
-        reason="success" if best_hold>=.50 else "no_bilateral_contact" if not touched else "released_or_low"
+        reason="success" if best_hold>=.50 else f"stalled_phase_{phase}" if not touched else "released_or_low"
     return {"success":stable and best_hold>=.5,"upright_to_end":stable,"touched_both":touched,
             "hold_s":best_hold,"max_lift_m":max_lift,"foot_drift_m":max_foot,"pelvis_drift_m":max_drift,
-            "elapsed_s":float(t),"ik_last_error_m":weak,"reason":reason,"trace":traces,"xml":xml if record else ""}
+            "elapsed_s":float(t),"ik_last_error_m":weak,"reason":reason,"phase_reached":phase,"trace":traces,"xml":xml if record else ""}
 
 
 def measure(standing_xml,rig,ppo,seeds,mode,control=True,grip=True):
