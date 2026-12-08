@@ -14,6 +14,13 @@ ARM=("UpperArmR","ForearmR","HandR")
 def vec(a): return " ".join(f"{float(x):.9g}" for x in a)
 def node(parent,tag,**kw): return E.SubElement(parent,tag,{k:str(v) for k,v in kw.items()})
 
+def collision_quat(geo):
+    if geo["type"]!="capsule":
+        return geo["quat"]
+    # Godot CapsuleShape3D has a Y axis; MuJoCo capsule has a Z axis.
+    w,x,y,z=geo["quat"]
+    return np.array([w+x,x-w,y-z,z+y])*np.sqrt(.5)
+
 def scene(rig,width,depth,mass,friction):
     root=E.Element("mujoco",model="Life Angelina shoulder-elbow-wrist grasp")
     node(root,"compiler",angle="degree",autolimits="true")
@@ -45,7 +52,7 @@ def scene(rig,width,depth,mass,friction):
                  range=vec([j["lo"][k],j["hi"][k]]),damping=.24,armature=.012)
             limit=j["effort"][k]
             node(actuators,"motor",name=joint,joint=joint,ctrlrange=vec([-limit,limit]))
-        node(parent,"geom",name=name+"_collider",type=g["type"],pos=vec(g["pos"]),quat=vec(g["quat"]),
+        node(parent,"geom",name=name+"_collider",type=g["type"],pos=vec(g["pos"]),quat=vec(collision_quat(g)),
              size=vec(g["size"]),mass=src["mass"],friction=".5 .01 .001",contype=2,conaffinity=1)
         last=pos
     node(parent,"site",name="grasp",pos="0 -.081 0",size=.005)
@@ -122,7 +129,7 @@ def attempt(rig,seed,settings,grip=True,record=False):
     for i in range(round((hold_start+.68)/dt)):
         t=i*dt
         if t<t_raise:
-            q=a=q0+(q1-q0)*smooth((t-.14)/.81)
+            q=q0+(q1-q0)*smooth((t-.14)/.81)
         else:
             q=q1+(q2-q1)*smooth((t-t_raise)/ascend)
         raw=kp*(q-sim.qpos[qa])-kd*sim.qvel[va]+sim.qfrc_bias[va]
@@ -188,7 +195,7 @@ def main():
         (a.out/"trace.json").write_text(json.dumps(r,indent=2))
     report={"scope":"Angelina's exported right arm with fixed chest, added two physical pads; not a whole-body or Godot test",
             "strategy":"torque-limited shoulder/elbow/wrist with physics tuning; no Cartesian carriage or neural policy",
-            "baseline":before,"tuned":after,"negative_open_pads":open_grip,
+            "capsule_Y_to_Z_corrected":True,"baseline":before,"tuned":after,"negative_open_pads":open_grip,
             "train_episodes":len(params)*len(grid),"parameters":best.tolist(),"example_seed":example}
     (a.out/"report.json").write_text(json.dumps(report,indent=2)+"\n")
     print("ARM_GRASP_FINAL",json.dumps(report),flush=True)
