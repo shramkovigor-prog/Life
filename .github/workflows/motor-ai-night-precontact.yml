@@ -51,6 +51,10 @@ jobs:
           from night_recovery import Recovery, assess, brief, rank, VAL, TEST
           from night_locomotion import Course, FrozenLift
           
+          class FrozenRecovery(FrozenLift):
+           def predict(self, obs, deterministic=True):
+              return self(obs), None
+
           class LandingAware(Recovery):
            def __init__(self, xml, guide, recovery):
               super().__init__(xml, guide, [], True)
@@ -102,7 +106,7 @@ jobs:
            torch.set_num_threads(1)
            xml=Path("warm/angelina.xml").read_text()
            guide=FrozenLift(PPO.load("lift/lift_policy.zip",device="cpu"))
-           recovery=FrozenLift(PPO.load("warm/recovery.zip",device="cpu"))
+           recovery=FrozenRecovery(PPO.load("warm/recovery.zip",device="cpu"))
            old=PPO.load("previous/place_retained_policy.zip",device="cpu")
            v=assess(xml,guide,old,recovery,[],VAL)
            old_holdout=assess(xml,guide,old,recovery,[],TEST)
