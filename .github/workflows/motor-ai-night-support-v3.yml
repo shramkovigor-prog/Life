@@ -1,0 +1,88 @@
+name: Angelina - recover from post-contact falls
+on:
+  push:
+    branches: [motor-ai-night-support-v3]
+    paths: ['.github/workflows/motor-ai-night-support-v3.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-locomotion
+          run-id: 48138020710
+          github-token: ${{github.token}}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-capsule-axis-audit
+          run-id: 48138445272
+          github-token: ${{github.token}}
+          path: corrected
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-in-place
+          run-id: 48121018181
+          github-token: ${{github.token}}
+          path: standing
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-lift-mirror
+          run-id: 48133339366
+          github-token: ${{github.token}}
+          path: lift
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-support-v2
+          run-id: 48143453432
+          github-token: ${{github.token}}
+          path: warm
+      - run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("feedback_train/night_recovery.py")
+          s=p.read_text()
+          edits=[
+          ("row=self.bank[int(self.np_random.integers(len(self.bank)))]",
+           "prob=np.asarray([r.get('sample_prob',1.) for r in self.bank],dtype=np.float64)\n        row=self.bank[int(self.np_random.choice(len(self.bank),p=prob/prob.sum()))]"),
+          ("        reward=.9*",
+           "        if self.training_mode:\n            load_margin=float(np.clip(force.min()/.10,0.,1.))\n            target_error=float(np.linalg.norm(move))\n            tilt=float(np.clip((1.-upright)/.28,0.,1.))\n            tilt_rate=float(np.linalg.norm(d.qvel[[3,5]]))\n            score+=.65*load_margin-1.6*target_error-1.20*tilt\n        reward=.9*"),
+          ("        self.rc_potential=score\n        success=",
+           "        if self.training_mode:\n            reward-=.05*min(tilt_rate,4.)+.085*tilt\n        self.rc_potential=score\n        success="),
+          ("min(1.,self.num_timesteps/200000.)", "min(1.,.58+self.num_timesteps/520000.)"),
+          ("    env=SubprocVecEnv",
+           "    warm_policy=PPO.load('warm/recovery.zip',device='cpu')\n    probe=Recovery(xml,guide,bank,False)\n    probe_mode={}\n    for row in bank:\n        obs=probe.arm(row,True)\n        for _ in range(111):\n            obs,_,end,cut,z=probe.step(warm_policy.predict(obs,deterministic=True)[0])\n            if end or cut: break\n        status=z['status']\n        probe_mode[status]=probe_mode.get(status,0)+1\n        row['sample_prob']=2.4 if status=='fall' else 1.25 if status=='slip' else 1.\n    print('LAND_TRAIN_FAILURES',json.dumps(probe_mode),flush=True)\n    env=SubprocVecEnv"),
+          ("    first.graft_actor(standing,agent)",
+           "    agent=PPO.load('warm/recovery.zip',env=env,device='cpu',custom_objects={'learning_rate':8e-5})\n    agent.set_random_seed(498056)"),
+          ("agent.learn(380928,callback=callback)","agent.learn(655360,callback=callback,reset_num_timesteps=True)"),
+          ]
+          for old,new in edits:
+              assert s.count(old)==1,old
+              s=s.replace(old,new)
+          p.with_name("night_support_v3.py").write_text(s)
+          PY
+          python -m py_compile feedback_train/night_support_v3.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - name: Recover stability after observed foot placement
+        run: python -u feedback_train/night_support_v3.py corrected/angelina_capsule_corrected.xml previous standing/balance_policy.zip lift/lift_policy.zip
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-night-support-v3
+          path: landing_results/
+          if-no-files-found: ignore
+          retention-days: 14
