@@ -1,0 +1,169 @@
+name: Angelina - learn uninterrupted alternating contacts with a fading lateral training aid
+on:
+  push:
+    branches: [motor-ai-walk-support-fade]
+    paths: ['.github/workflows/motor-ai-walk-support-fade.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-precontact
+          run-id: 48185915834
+          github-token: ${{github.token}}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-lift-mirror
+          run-id: 48133339366
+          github-token: ${{github.token}}
+          path: lift
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-support-v4
+          run-id: 48180487955
+          github-token: ${{github.token}}
+          path: warm
+      - run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("feedback_train/night_locomotion.py")
+          s=p.read_text()
+          a='use_guide=not self.foot_lifted and (self.mode!="run" or self.progress_count==0)'
+          b='        if self.training_mode and self.mode=="place":'
+          c='        if first_mark:reward+=3.'
+          assert all(s.count(x)==1 for x in (a,b,c))
+          s=s.replace(a,'use_guide=not self.foot_lifted and self.progress_count==0')
+          s=s.replace(b,'        if self.training_mode and self.mode in ("place","walk"):')
+          s=s.replace(c,'        if self.training_mode and self.mode=="walk" and self.progress_count:\n            speed=float(np.clip(-d.qvel[2],-.25,.48))\n            reward+=.22*speed-.025-.055*(not feet.any())\n        if first_mark:reward+=3.')
+          p.write_text(s)
+          PY
+          cat > feedback_train/walk_continuous.py <<'PY'
+          from functools import partial
+          from pathlib import Path
+          import json,time
+          import torch
+          import numpy as np
+          import mujoco as mj
+          from stable_baselines3 import PPO
+          from stable_baselines3.common.callbacks import BaseCallback
+          from stable_baselines3.common.vec_env import SubprocVecEnv
+          from night_locomotion import Course,FrozenLift,evaluate
+          from night_recovery import VAL,TEST
+          
+
+          class SupportCourse(Course):
+              def __init__(self,xml,guide):
+                  super().__init__(xml,"walk",guide,True)
+                  self.assist=1.
+              def step(self,act):
+                  # A lateral-only training aid, like guide rails. It does not carry weight
+                  # or propel the character. Deployment and every scored run use plain Course.
+                  d,m=self.state,self.model
+                  previous=d.xfrc_applied[self.body].copy()
+                  if self.assist>0.:
+                      feet,hit=self._contacts()
+                      if feet.any() and not hit:
+                          mj.mj_subtreeVel(m,d)
+                          com=float(d.subtree_com[self.body,0])
+                          vx=float(d.subtree_linvel[self.body,0])
+                          feet_x=self._sole_xy()[:,0]
+                          demand=float(feet_x[1-self.side]) if feet[1-self.side] else float(feet_x[self.side])
+                          if feet.all():
+                              mid=float(feet_x.mean())
+                              t=min(1.,(self.count-self.phase_start)*self.dt/.20)
+                              demand=mid+(demand-mid)*t
+                          weight=float(m.body_subtreemass[self.body])*9.81
+                          d.xfrc_applied[self.body,0]+=self.assist*weight*float(np.clip(3.5*(demand-com)-.8*vx,-.25,.25))
+                  try:
+                      return super().step(act)
+                  finally:
+                      d.xfrc_applied[self.body]=previous
+
+          def audit(data):
+              rows=data["rows"]
+              ok=[]
+              for x in rows:
+                  marks=x["footfalls"]
+                  if len(marks)!=4: continue
+                  gaps=[b["seconds"]-a["seconds"] for a,b in zip(marks,marks[1:])]
+                  if (x["success"] and max(gaps)<=.85 and x["speed_m_s"]>=.24
+                      and all(b["side"]!=a["side"] for a,b in zip(marks,marks[1:]))):
+                      ok.append(x)
+              return {"trials":len(rows),"four":sum(x["completed_steps"]==4 for x in rows),
+                      "qualified_four":len(ok),"qualified_by_side":[sum(x["side"]==side for x in ok) for side in range(2)],
+                      "steps_at_least":[sum(x["completed_steps"]>=n for x in rows) for n in range(1,5)],
+                      "mean_speed_m_s":round(data["mean_speed_m_s"],3)}
+          
+          def order(q):
+              return (q["qualified_four"],q["four"],*reversed(q["steps_at_least"][1:]),q["steps_at_least"][0],q["mean_speed_m_s"])
+          
+          class Keep(BaseCallback):
+              def __init__(self,xml,guide,out,key):
+                  super().__init__(); self.xml=xml; self.guide=guide; self.out=out
+                  self.best=key; self.next=0; self.until=time.monotonic()+19*60
+              def _on_step(self): return time.monotonic()<self.until
+              def _on_rollout_start(self):
+                  self.training_env.set_attr("difficulty",min(1.,.70+self.num_timesteps/140000.))
+                  self.training_env.set_attr("assist",max(0.,1.-self.num_timesteps/86016.))
+                  if self.num_timesteps>=self.next:
+                      self.next=self.num_timesteps+24576; self.check()
+              def check(self):
+                  q=audit(evaluate(self.xml,"walk",self.guide,self.model,VAL))
+                  print("WALK_CONTINUOUS_PROGRESS",self.num_timesteps,json.dumps(q),flush=True)
+                  if order(q)>self.best:
+                      self.best=order(q); self.model.save(self.out/"policy.zip")
+          
+          def main():
+              torch.set_num_threads(1)
+              xml=Path("warm/angelina.xml").read_text()
+              guide=FrozenLift(PPO.load("lift/lift_policy.zip",device="cpu"))
+              init=PPO.load("previous/approach.zip",device="cpu")
+              out=Path("walk_results"); out.mkdir(exist_ok=True)
+              init.save(out/"policy.zip")
+              before=audit(evaluate(xml,"walk",guide,init,TEST))
+              initial=audit(evaluate(xml,"walk",guide,init,VAL))
+              print("WALK_CONTINUOUS_BASELINE",json.dumps(before),flush=True)
+              env=SubprocVecEnv([partial(SupportCourse,xml,guide) for _ in range(4)],start_method="spawn")
+              try:
+                  net=PPO.load("previous/approach.zip",env=env,device="cpu",custom_objects={"learning_rate":1.1e-4})
+                  net.set_random_seed(618251)
+                  cb=Keep(xml,guide,out,order(initial))
+                  net.learn(163840,callback=cb,reset_num_timesteps=True)
+                  cb.check()
+              finally:
+                  env.close()
+              best=PPO.load(out/"policy.zip",device="cpu")
+              holdout=evaluate(xml,"walk",guide,best,TEST,trace=True)
+              after=audit(holdout)
+              passed=after["qualified_four"]>=75 and min(after["qualified_by_side"])>=35
+              report={"baseline":before,"after":after,"passed":passed,"scored_model_has_no_assist":True,"steps_in_training":net.num_timesteps}
+              print("WALK_CONTINUOUS_FINAL",json.dumps(report),flush=True)
+              (out/"report.json").write_text(json.dumps({"summary":report,"holdout":holdout},indent=2))
+          if __name__=="__main__": main()
+          PY
+          python -m py_compile feedback_train/night_locomotion.py feedback_train/walk_continuous.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - run: python -u feedback_train/walk_continuous.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-walk-support-fade
+          path: walk_results/
+          if-no-files-found: ignore
+          retention-days: 14
