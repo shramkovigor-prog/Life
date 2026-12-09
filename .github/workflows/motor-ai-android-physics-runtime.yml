@@ -1,0 +1,121 @@
+name: Life - Android x86_64 emulator physics smoke test
+on:
+  push:
+    branches: [motor-ai-android-physics-runtime]
+    paths: ['.github/workflows/motor-ai-android-physics-runtime.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  android-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - name: Get the same MuJoCo version used for training
+        run: git clone --depth 1 --branch 3.3.7 https://github.com/google-deepmind/mujoco.git upstream
+      - name: Cross-compile physics library for Android x86_64
+        run: |
+          set -euo pipefail
+          NDK="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
+          test -f "$NDK/build/cmake/android.toolchain.cmake"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("upstream/src/engine/engine_util_errmem.c")
+          s=p.read_text()
+          a="  return _aligned_malloc(size, align);"
+          b="defined(__EMSCRIPTEN__)"
+          assert s.count(a)==1 and s.count(b)==1
+          s=s.replace(a,a+"\n#elif defined(__ANDROID__)\n  void* ptr = NULL;\n  return posix_memalign(&ptr, align, size) == 0 ? ptr : NULL;")
+          s=s.replace(b,b+" || defined(__ANDROID__)")
+          p.write_text(s)
+          PY
+          printf 'ANDROID_NDK=%s\n' "$NDK" >> "$GITHUB_ENV"
+          cmake -S upstream -B b -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=x86_64 -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_shared \
+            -DMUJOCO_BUILD_EXAMPLES=OFF -DMUJOCO_BUILD_SIMULATE=OFF \
+            -DMUJOCO_BUILD_TESTS=OFF -DMUJOCO_ENABLE_AVX_INTRINSICS=OFF
+          cmake --build b --target mujoco --parallel 4
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-support-v4
+          run-id: 48180487955
+          github-token: ${{github.token}}
+          path: model
+      - name: Build the native test
+        run: |
+          set -euo pipefail
+          mkdir -p native runtime-results
+          llvm="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          so="$(find b -type f -name 'libmujoco.so*' -print -quit)"
+          cp "$so" native/libmujoco.so
+          cp "$llvm/sysroot/usr/lib/x86_64-linux-android/libc++_shared.so" native/
+          cp model/angelina.xml native/
+          cat > test.c <<'C'
+          #include <math.h>
+          #include <stdio.h>
+          #include <mujoco/mujoco.h>
+          int main(int argc, char **argv) {
+            if (argc != 2 || mj_version() != mjVERSION_HEADER) return 1;
+            char err[1024] = {0};
+            mjModel* m = mj_loadXML(argv[1], NULL, err, sizeof(err));
+            if (!m) { fprintf(stderr, "%s\n", err); return 2; }
+            mjData* d = mj_makeData(m);
+            if (!d || m->nu != 39 || m->nq < 40) return 3;
+            mj_forward(m, d);
+            const double y = d->qpos[1];
+            int contacts = 0;
+            for (int i = 0; i < 240; ++i) {
+              for (int j = 0; j < m->nu; ++j) d->ctrl[j] = 0.01*sin(0.1*(i+j));
+              mj_step(m,d);
+              contacts += d->ncon > 0;
+              for (int k = 0; k < m->nq; ++k) if (!isfinite(d->qpos[k])) return 4;
+            }
+            if (fabs(d->time-240*m->opt.timestep)>1e-7 || !contacts ||
+                fabs(d->qpos[1]-y)<1e-4) return 5;
+            printf("ANDROID_MJ_SMOKE_PASS version=%s actuators=%d qpos=%d ticks=240 contacts=%d seconds=%.5f root_y=%.5f\n",
+                   mj_versionString(), m->nu, m->nq, contacts, d->time, d->qpos[1]);
+            mj_deleteData(d);
+            mj_deleteModel(m);
+            return 0;
+          }
+          C
+          "$llvm/bin/x86_64-linux-android26-clang" -O2 -Wall -Wextra -Werror \
+            -Iupstream/include test.c -Lnative -lmujoco -lm -o native/probe
+      - name: Boot Android and load Angelina physics
+        run: |
+          set -euo pipefail
+          ls -l /dev/kvm
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          sdk="$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -print -quit)"
+          avd="$(dirname "$sdk")/avdmanager"
+          test -x "$avd" || avd="$(find "$ANDROID_HOME/cmdline-tools" -name avdmanager -print -quit)"
+          image='system-images;android-34;google_apis;x86_64'
+          "$sdk" --install "$image" emulator platform-tools
+          printf 'no\n' | "$avd" create avd --force -n life_smoke -k "$image"
+          "$ANDROID_HOME/emulator/emulator" -avd life_smoke -no-window -no-audio -no-boot-anim \
+            -no-snapshot -gpu swiftshader_indirect -memory 2048 >runtime-results/emulator.log 2>&1 &
+          emu_pid=$!
+          trap 'kill "$emu_pid" || true' EXIT
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          timeout 180 adb wait-for-device
+          for i in $(seq 1 90); do
+            if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then break; fi
+            kill -0 "$emu_pid"
+            sleep 2
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          adb shell getprop ro.product.cpu.abi | tee runtime-results/abi.txt
+          grep -q x86_64 runtime-results/abi.txt
+          adb shell mkdir -p /data/local/tmp/life_smoke
+          adb push native/. /data/local/tmp/life_smoke/
+          adb shell 'cd /data/local/tmp/life_smoke && chmod 700 probe && LD_LIBRARY_PATH=. ./probe angelina.xml' | tee runtime-results/physics.txt
+          grep -q '^ANDROID_MJ_SMOKE_PASS' runtime-results/physics.txt
+          printf '%s\n' 'Android 34 x86_64 native simulation. Not Godot, ARM64 device or APK testing.' >runtime-results/scope.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: life-android-x86-runtime
+          path: runtime-results/
+          if-no-files-found: ignore
+          retention-days: 14
