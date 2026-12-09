@@ -1,0 +1,194 @@
+name: Angelina - learn balance from real support transitions
+on:
+  push:
+    branches: [motor-ai-walk-capture-rollin]
+    paths: ['.github/workflows/motor-ai-walk-capture-rollin.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-walk-foot-tracking
+          run-id: 48260289170
+          github-token: ${{github.token}}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-lift-mirror
+          run-id: 48133339366
+          github-token: ${{github.token}}
+          path: lift
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-support-v4
+          run-id: 48180487955
+          github-token: ${{github.token}}
+          path: warm
+      - run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("feedback_train/night_locomotion.py")
+          s=p.read_text()
+          a='use_guide=not self.foot_lifted and (self.mode!="run" or self.progress_count==0)'
+          assert s.count(a)==1
+          p.write_text(s.replace(a,'use_guide=not self.foot_lifted and (self.progress_count==0 or getattr(self,"rearm",False))'))
+          PY
+          cat > feedback_train/walk_capture.py <<'PY'
+          from functools import partial
+          from pathlib import Path
+          import json, time
+          import numpy as np
+          import torch
+          from stable_baselines3 import PPO
+          from stable_baselines3.common.callbacks import BaseCallback
+          from stable_baselines3.common.vec_env import SubprocVecEnv
+          from night_locomotion import Course,FrozenLift
+          from night_recovery import VAL,TEST
+          
+          class BalanceCourse(Course):
+              def __init__(self,xml,guide,training=False):
+                  super().__init__(xml,"walk",guide,training)
+                  self.rearm=True
+                  self.rollin = FrozenLift(PPO.load("previous/policy.zip",device="cpu")) if training else None
+                  self.rollin_chance = .90
+          
+              def reset(self,*,seed=None,options=None):
+                  obs,info=super().reset(seed=seed,options=options)
+                  if self.rollin is None or self.np_random.random()>self.rollin_chance:
+                      return obs,info
+                  for attempt in range(4):
+                      for _ in range(220):
+                          obs,_,dead,cut,_=Course.step(self,self.rollin(obs))
+                          if dead or cut: break
+                          if self.progress_count==1:
+                              # Preserve the exact state, previous motor actions, phase clock and contacts.
+                              return obs,info
+                      obs,info=super().reset(options=options)
+                  return obs,info
+          
+              def step(self,act):
+                  phase,side=self.progress_count,self.side
+                  obs,reward,done,cut,z=super().step(act)
+                  if self.training_mode and phase>0 and self.progress_count==phase and not (done or cut):
+                      feet,hit=self._contacts()
+                      stance=1-side
+                      anchor=self._sole_xy()[stance,0]
+                      # Velocity-aware lateral balance: reward braking drift over the loaded foot.
+                      # Never touch forces, acceleration, or physics coordinates.
+                      capture=self.state.qpos[0]+.22*self.state.qvel[0]
+                      slip=abs(float(anchor-self.pose[stance,0]))
+                      load=self._load()
+                      if not hit and feet[stance] and load[stance]>.10:
+                          balance=np.exp(-abs(capture-anchor)/.095)
+                          reward+=.23*(balance-.45)-.08*min(1.,slip/.085)
+                      if self.foot_lifted:
+                          # Do not reward balancing in place more than moving the freed foot.
+                          ahead=float(self.pose[side,1]-self._sole_xy()[side,1])
+                          reward+=.22*(np.exp(-abs(ahead-self.distance)/.08)-.55)
+                  return obs,float(reward),done,cut,z
+          
+          def evaluate(xml,guide,first,policy,seeds,trace=False):
+              e=BalanceCourse(xml,guide)
+              rows=[]; replays={}
+              for i,seed in enumerate(seeds):
+                  side=i%2
+                  obs,_=e.reset(seed=seed,options={"side":side})
+                  traj=[]
+                  while True:
+                      if trace: traj.append({"t":e.count*e.dt,"qpos":e.state.qpos.tolist()})
+                      active=first if e.progress_count==0 else policy
+                      obs,_,done,cut,z=e.step(active(obs))
+                      if done or cut: break
+                  if trace and z["success"] and str(side) not in replays: replays[str(side)]=traj
+                  rows.append(dict(seed=seed,side=side,**z))
+              return {"rows":rows,"replays":replays,"mean_speed_m_s":float(np.mean([r["speed_m_s"] for r in rows]))}
+          
+          def audit(data):
+              rows=data["rows"]
+              ok=[]
+              for x in rows:
+                  marks=x["footfalls"]
+                  if len(marks)!=4: continue
+                  gaps=[b["seconds"]-a["seconds"] for a,b in zip(marks,marks[1:])]
+                  if (x["success"] and max(gaps)<=.85 and x["speed_m_s"]>=.24
+                      and all(b["side"]!=a["side"] for a,b in zip(marks,marks[1:]))):
+                      ok.append(x)
+              return {"trials":len(rows),"four":sum(x["completed_steps"]==4 for x in rows),
+                      "qualified_four":len(ok),"qualified_by_side":[sum(x["side"]==side for x in ok) for side in range(2)],
+                      "steps_at_least":[sum(x["completed_steps"]>=n for x in rows) for n in range(1,5)],
+                      "mean_speed_m_s":round(data["mean_speed_m_s"],3)}
+          
+          def order(q):
+              return (q["qualified_four"],q["four"],*reversed(q["steps_at_least"][1:]),q["steps_at_least"][0],q["mean_speed_m_s"])
+          
+          
+          class Keep(BaseCallback):
+              def __init__(self,xml,guide,first,out,key):
+                  super().__init__()
+                  self.xml=xml;self.guide=guide;self.first=first;self.out=out;self.best=key
+                  self.next=0;self.until=time.monotonic()+20*60
+              def _on_step(self): return time.monotonic()<self.until
+              def _on_rollout_start(self):
+                  self.training_env.set_attr("rollin_chance",max(.62,.90-self.num_timesteps/480000.))
+                  if self.num_timesteps>=self.next:
+                      self.next=self.num_timesteps+16384
+                      self.check()
+              def check(self):
+                  q=audit(evaluate(self.xml,self.guide,self.first,FrozenLift(self.model),VAL))
+                  print("WALK_CAPTURE_PROGRESS",self.num_timesteps,json.dumps(q),flush=True)
+                  if order(q)>self.best:
+                      self.best=order(q);self.model.save(self.out/"policy.zip")
+          
+          def main():
+              torch.set_num_threads(1)
+              xml=Path("warm/angelina.xml").read_text()
+              guide=FrozenLift(PPO.load("lift/lift_policy.zip",device="cpu"))
+              init=PPO.load("previous/policy.zip",device="cpu")
+              first=FrozenLift(init)
+              out=Path("walk_results");out.mkdir(exist_ok=True)
+              init.save(out/"policy.zip")
+              before=audit(evaluate(xml,guide,first,first,TEST))
+              val=audit(evaluate(xml,guide,first,first,VAL))
+              print("WALK_CAPTURE_BASELINE",json.dumps(before),flush=True)
+              env=SubprocVecEnv([partial(BalanceCourse,xml,guide,True) for _ in range(4)],start_method="spawn")
+              try:
+                  net=PPO.load("previous/policy.zip",env=env,device="cpu",custom_objects={"learning_rate":1.0e-4})
+                  net.set_random_seed(921619)
+                  cb=Keep(xml,guide,first,out,order(val))
+                  net.learn(147456,callback=cb,reset_num_timesteps=True)
+                  cb.check()
+              finally: env.close()
+              hold=evaluate(xml,guide,first,FrozenLift(PPO.load(out/"policy.zip",device="cpu")),TEST,trace=True)
+              after=audit(hold)
+              report={"baseline":before,"after":after,"passed":after["qualified_four"]>=75 and min(after["qualified_by_side"])>=35,
+                      "training_timesteps":net.num_timesteps,"controller":"fixed learned first-step actor; frozen lift rearmed; trainable continuation",
+                      "holdout_starts_from_standing":True,"no_external_assistance":True}
+              print("WALK_CAPTURE_FINAL",json.dumps(report),flush=True)
+              (out/"report.json").write_text(json.dumps({"summary":report,"holdout":hold},indent=2))
+          if __name__=="__main__":main()
+          PY
+          python -m py_compile feedback_train/night_locomotion.py feedback_train/walk_capture.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - run: python -u feedback_train/walk_capture.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-walk-capture-rollin
+          path: walk_results/
+          if-no-files-found: ignore
+          retention-days: 14
