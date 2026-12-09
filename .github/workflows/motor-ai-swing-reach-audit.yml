@@ -318,7 +318,7 @@ jobs:
           PY
           python -m py_compile feedback_train/night_precontact.py feedback_train/night_chain.py
           python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1 scipy==1.15.3
       - name: Audit exact second-foot target from live swing states
         run: |
           cat > feedback_train/swing_reach_audit.py <<'PY'
