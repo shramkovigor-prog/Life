@@ -92,13 +92,26 @@ jobs:
           test -x "$avd" || avd="$(find "$ANDROID_HOME/cmdline-tools" -name avdmanager -print -quit)"
           image='system-images;android-34;google_apis;x86_64'
           "$sdk" --install "$image" emulator platform-tools
-          printf 'no\n' | "$avd" create avd --force -n life_smoke -k "$image"
+          export ANDROID_USER_HOME="$HOME/.android"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          unset ANDROID_SDK_HOME
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'no\n' | "$avd" create avd --force -n life_smoke -k "$image" -p "$ANDROID_AVD_HOME/life_smoke.avd"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | tee runtime-results/avds.txt
+          grep -Fxq life_smoke runtime-results/avds.txt
           "$ANDROID_HOME/emulator/emulator" -avd life_smoke -no-window -no-audio -no-boot-anim \
             -no-snapshot -gpu swiftshader_indirect -memory 2048 >runtime-results/emulator.log 2>&1 &
           emu_pid=$!
-          trap 'kill "$emu_pid" || true' EXIT
+          trap 'tail -n 35 runtime-results/emulator.log || true; kill "$emu_pid" 2>/dev/null || true' EXIT
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
-          timeout 180 adb wait-for-device
+          timeout 120 sh -c 'adb wait-for-device' &
+          wait_pid=$!
+          for i in $(seq 1 60); do
+            kill -0 "$wait_pid" 2>/dev/null || break
+            kill -0 "$emu_pid" 2>/dev/null || { kill "$wait_pid" 2>/dev/null || true; exit 1; }
+            sleep 2
+          done
+          wait "$wait_pid"
           for i in $(seq 1 90); do
             if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then break; fi
             kill -0 "$emu_pid"
