@@ -1,0 +1,438 @@
+name: Angelina - learn vertical ground impulse from measured support and COM speed
+on:
+  push:
+    branches: [motor-ai-jump-ground-impulse]
+    paths: ['.github/workflows/motor-ai-jump-ground-impulse.yml', 'feedback_train/train_jump_contact.py']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        leg_strength: [1.0]
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-in-place
+          run-id: 48121018181
+          github-token: ${{ github.token }}
+          path: stand
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-jump-effort-handoff
+          run-id: 48239269609
+          github-token: ${{ github.token }}
+          path: loaded
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-capsule-axis-audit
+          run-id: 48138445272
+          github-token: ${{ github.token }}
+          path: corrected
+      - run: |
+          cat > feedback_train/train_jump_contact.py <<'PY'
+          """Learn an additive torque policy for a physically gated jump, no pose playback."""
+          import argparse
+          import json
+          from pathlib import Path
+          import time
+          
+          import mujoco as mj
+          import numpy as np
+          import torch
+          from stable_baselines3 import PPO
+          
+          import train_still as stand
+          
+          N = 135
+          STRENGTH=1.0
+          CONTACT_PHASES=True
+          EFFORT_HANDOFF=True
+          IMPULSE=None
+          CHANNELS = (
+              ("ThighL_x","ThighR_x"),
+              ("ShinL_x","ShinR_x"),
+              ("FootL_x","FootR_x"),
+              ("LowerTorso_x",),
+              ("Chest_x",),
+              ("UpperArmL_x","UpperArmR_x"),
+          )
+          
+          
+          class GroundJump(stand.Balance):
+              def __init__(self, xml):
+                  super().__init__(xml, "quiet")
+                  self.indices = []
+                  names = [self.model.joint(j).name for j in self.hinges]
+                  for family in CHANNELS:
+                      self.indices.append(np.array([names.index(n) for n in family]))
+                  assert self.model.nv-self.model.nu == 6 and self.model.nu==39
+                  self.muscle_scale=np.ones(39,dtype=np.float32)
+                  for idx in self.indices[:3]:
+                      self.muscle_scale[idx]=STRENGTH
+                      self.model.actuator_gear[idx,0]*=STRENGTH
+          
+              def clearances(self):
+                  d=self.state
+                  return np.array([d.geom_xpos[g,1] - np.dot(np.abs(d.geom_xmat[g].reshape(3,3)[1]),self.model.geom_size[g]) for g in self.soles])
+          
+              def actuator_step(self, action):
+                  self.state.ctrl[:] = np.clip(action,-1,1)
+                  mj.mj_step(self.model,self.state,nstep=stand.FRAME_SKIP)
+                  mj.mj_forward(self.model,self.state)
+                  self.count+=1
+                  self.previous[:] = np.clip(action,-1,1)*self.muscle_scale/.75
+          
+              def body_info(self):
+                  d=self.state
+                  feet,hit=self._contacts()
+                  return (feet,bool(hit),float(self._upright()[1]),float(d.qpos[1]),
+                          float(np.linalg.norm(d.qpos[[0,2]]-self.base)),
+                          float(np.linalg.norm(d.qvel[:3])),float(min(self.clearances())))
+          
+          
+          def sigmoid(x):
+              return 1/(1+np.exp(-x))
+          
+          
+          def pulse(theta,k,start=.16):
+              # Search timing and torque amplitudes from physics; no joint positions are prescribed.
+              durations=.11+.36*sigmoid(theta[-4:])
+              switches=start+np.cumsum(durations)
+              pos=int(np.searchsorted(switches,k))
+              if k<start or pos>=4:
+                  return None
+              return .95*np.tanh(theta[:24].reshape(4,6)[pos])
+          
+          
+          def rollout(xml, actor, weights, seeds, coach, crouch_only=False):
+              envs=[GroundJump(xml) for _ in seeds]
+              obs=np.stack([e.reset(seed=s)[0] for e,s in zip(envs,seeds)])
+              marks=[dict(dip=0.,air=0,run=0,rise=0.,clearance=0.,takeoff_height=e.height,
+                          takeoff_velocity=0.,departure_com_up=0.,safe_com_up=0.,unloaded_ticks=0,bilateral_push_ticks=0,safe_air_ticks=0,grounded=False,landed=False,land_streak=0,
+                          stable=0,fallen=False,success=False,ended=False,drift=0.,launch_at=-1,peak_up=0.,launch_gain=0.,launch_height=0.,land_on=-1,crouch_quality=0.,crouch_streak=0) for e in envs]
+              for k in range(N):
+                  alive=[i for i,x in enumerate(marks) if not x["ended"]]
+                  if not alive:
+                      break
+                  with torch.inference_mode():
+                      batch=actor.predict(obs[alive],deterministic=True)[0]
+                  for i,a in zip(alive,batch):
+                      e=envs[i]; x=marks[i]
+                      a=np.asarray(a,dtype=np.float32)*.75/e.muscle_scale
+                      if x["launch_at"]<0:
+                          p=pulse(coach[i] if coach.ndim==2 else coach,k*e.dt)
+                      elif x["landed"]:
+                          p=.6*np.tanh(weights[i][18:24]) if k-x["land_on"]<13 else None
+                      elif CONTACT_PHASES:
+                          t=(k-x["launch_at"])*e.dt
+                          dt0=.045+.14*sigmoid(weights[i][24])
+                          dt1=.08+.25*sigmoid(weights[i][25])
+                          contact,_=e._contacts()
+                          if x["safe_air_ticks"]>0 and not contact.any():
+                              idx=2
+                          elif t<dt0:
+                              idx=0
+                          else:
+                              idx=1
+                          p=.95*np.tanh(weights[i][6*idx:6*idx+6]) if idx==2 or t<dt0+dt1 else None
+                      else:
+                          tick=(k-x["launch_at"])*e.dt
+                          # Only search flight control torques here. Prior crouch is reused.
+                          p=pulse(weights[i],tick,start=0.)
+                      if p is not None:
+                          contact_drive=(EFFORT_HANDOFF and CONTACT_PHASES and x["launch_at"]>=0
+                                         and not x["landed"] and e._contacts()[0].any())
+                          elapsed=(k-x["launch_at"]+1)*e.dt if contact_drive else 0.
+                          alpha=(.95*sigmoid(weights[i][27])*min(1.,elapsed/.06)) if contact_drive else 0.
+                          for group,(dst,b) in enumerate(zip(e.indices,p)):
+                              if group<3 and contact_drive:
+                                  # Permit the learned push to replace sagittal leg standing torque.
+                                  # Preserve the standing actor on all other axes and in flight/landing.
+                                  a[dst]=(1.-alpha)*a[dst]+b
+                              else:
+                                  a[dst]+=b/e.muscle_scale[dst] if x["launch_at"]<0 else b
+                      if IMPULSE is not None and x['launch_at']>=0 and not x['landed'] and x['safe_air_ticks']==0:
+                          a=IMPULSE(e,a,weights[i][28:],(k-x['launch_at']+1)*e.dt)
+                      e.actuator_step(a)
+                      feet,hit,up,h,drift,speed,clearance=e.body_info()
+                      x["drift"]=max(x["drift"],drift)
+                      if feet.all() and x["air"]==0:
+                          x["grounded"]=True
+                          x["dip"]=max(x["dip"],e.height-h)
+                      depth=e.height-h
+                      if x["launch_at"]<0 and k>=8:
+                          smooth=float(np.exp(-((depth-.066)/.038)**2))*float(np.exp(-(e.state.qvel[1]/.8)**2))
+                          x["crouch_quality"]=max(x["crouch_quality"],smooth*max(0.,up)**3*(.2+.4*feet.sum()))
+                          candidate=feet.all() and .035<=depth<=.15 and up>.88 and abs(e.state.qvel[1])<.6
+                          x["crouch_streak"]=x["crouch_streak"]+1 if candidate else 0
+                          if x["crouch_streak"]>=3:
+                              x["launch_at"]=k+1;x["launch_height"]=h
+                              if crouch_only:
+                                  x["ended"]=True
+                                  continue
+                      if x["launch_at"]>=0 and not x["landed"]:
+                          x["peak_up"]=max(x["peak_up"],float(e.state.qvel[1]))
+                          x["launch_gain"]=max(x["launch_gain"],h-x["launch_height"])
+                          if up>.90 and not hit and drift<.16:
+                              mj.mj_subtreeVel(e.model,e.state)
+                              v=float(e.state.subtree_linvel[e.model.body("Pelvis").id,1])
+                              x["safe_com_up"]=max(x["safe_com_up"],v)
+                              x["bilateral_push_ticks"]+=int(feet.all() and v>.25)
+                              x["unloaded_ticks"]+=int(not feet.all() and v>.20)
+                              x["safe_air_ticks"]+=int(not feet.any() and clearance>.003 and v>0)
+                      airborne=bool(x["launch_at"]>=0 and not feet.any() and clearance>.003 and x["grounded"] and not x["landed"])
+                      if airborne:
+                          if x["run"]==0:
+                              x["takeoff_height"]=h
+                              x["takeoff_velocity"]=float(e.state.qvel[1])
+                              mj.mj_subtreeVel(e.model,e.state)
+                              x['departure_com_up']=float(e.state.subtree_linvel[e.model.body('Pelvis').id,1])
+                          x["run"]+=1
+                          x["air"]=max(x["air"],x["run"])
+                          x["rise"]=max(x["rise"],h-x["takeoff_height"])
+                          x["clearance"]=max(x["clearance"],clearance)
+                      else:
+                          if x["air"]>=3 and feet.any() and not x["landed"]:
+                              x["landed"]=True;x["land_on"]=k
+                          x["run"]=0
+                      if x["landed"] and feet.all() and up>.94 and abs(h-e.height)<.16 and speed<.32:
+                          x["land_streak"]+=1
+                          x["stable"]=max(x["stable"],x["land_streak"])
+                      elif x["landed"]:
+                          x["land_streak"]=0
+                      x["fallen"]=bool(hit or up<.65 or h<e.height-.37 or drift>.32 or not np.isfinite(e.state.qpos).all())
+                      x["success"]=bool(x["dip"]>=.035 and x["air"]>=4 and x["rise"]>=.04 and x["clearance"]>=.055
+                                         and x["takeoff_velocity"]>.24 and x["stable"]>=25 and drift<=.20 and not x["fallen"])
+                      x["ended"]=x["fallen"] or x["success"]
+                      obs[i]=e._observe(feet)
+              scores=[]
+              for x in marks:
+                  quality=(1.5*min(x["dip"]/.055,1)+2.5*min(x["air"]/5,1)+5.*min(x["rise"]/.07,1)
+                           +2.*min(x["clearance"]/.08,1)+1.*float(x["landed"])
+                           +2.*min(x["stable"]/25,1)+max(0.,min(1.,x["takeoff_velocity"]/.6))
+                           -3.*x["fallen"]-4.*x["drift"]+7.*min(x["safe_com_up"]/.95,1.)+5.*min(x["safe_air_ticks"]/4.,1.)+.45*min(x["bilateral_push_ticks"]/5.,1.))
+                  scores.append(5.*x["crouch_quality"]+9.*(x["launch_at"]>=0)-2.*x["fallen"]-3.*x["drift"] if crouch_only else quality+18.*x["success"])
+              return np.asarray(scores),marks
+          
+          
+          def summarize(marks):
+              return {
+                 "trials":len(marks),
+                 "crouched":sum(x["dip"]>=.035 for x in marks),
+                 "airborne":sum(x["air"]>=4 and x["rise"]>=.04 and x["clearance"]>=.055 for x in marks),
+                 "loaded":sum(x["launch_at"]>=0 for x in marks),
+                 "landed_after_qualified_air":sum(x["landed"] and x["air"]>=4 and x["rise"]>=.04 and x["clearance"]>=.055 for x in marks),
+                 "median_upward_m_s":round(float(np.median([x["peak_up"] for x in marks])),3),
+                 "median_safe_com_up_m_s":round(float(np.median([x["safe_com_up"] for x in marks])),3),
+                 "safe_air_any":sum(x["safe_air_ticks"]>0 for x in marks),
+                 "bilateral_push_any":sum(x["bilateral_push_ticks"]>0 for x in marks),
+                 "stable":sum(x["stable"]>=25 for x in marks),
+                 "success":sum(x["success"] for x in marks),
+                 "median_height_cm":round(100*float(np.median([x["rise"] for x in marks])),2),
+              }
+          
+          
+          def evaluate(xml,net,theta,seeds,coach):
+              return rollout(xml,net,np.repeat(theta[None,:],len(seeds),axis=0),seeds,coach)
+          
+          
+          def main():
+              global STRENGTH,CONTACT_PHASES,EFFORT_HANDOFF
+              p=argparse.ArgumentParser()
+              p.add_argument("stand",type=Path)
+              p.add_argument("crouch",type=Path)
+              p.add_argument("--out",default=Path("jump_results"),type=Path)
+              p.add_argument("--smoke",action="store_true")
+              p.add_argument("--strength",type=float,choices=(1.,1.3),default=1.)
+              a=p.parse_args()
+              STRENGTH=a.strength
+              torch.set_num_threads(1)
+              t0=time.monotonic()
+              xml=Path("corrected/angelina_capsule_corrected.xml").read_text()
+              actor=PPO.load(a.stand,device="cpu")
+              warm=json.loads(a.crouch.read_text())
+              coach=np.asarray(warm["crouch_theta"])
+              if a.smoke:
+                  _,rows=evaluate(xml,actor,np.zeros(28),range(415000,415004),coach)
+                  assert len(rows)==4
+                  print("JUMP_SMOKE",json.dumps(summarize(rows)),flush=True)
+                  return
+              a.out.mkdir(parents=True,exist_ok=True)
+              rg=np.random.default_rng(16120)
+              crouch_val=range(437500,437512)
+              _,check=rollout(xml,actor,np.zeros((len(crouch_val),28)),crouch_val,coach,True)
+              crouch_best=(sum(q["launch_at"]>=0 for q in check),)
+              print("CROUCH_SELECTED",json.dumps({"loaded":crouch_best[0],"trials":len(crouch_val),"strength":STRENGTH}),flush=True)
+              mu=np.asarray(warm["theta"]).copy()
+              sd=np.full(28,.9)
+              sd[-4:]=.7
+              valid=tuple(range(437000,437010))
+              test=tuple(range(438000,438050))
+              champion=mu.copy(); best=(-1,-1,-999.)
+              hist=[]
+              for g in range(72):
+                  perturb=rg.normal(0.,1.,(24,28))
+                  bank=np.clip(mu+np.vstack((np.zeros((1,28)),perturb,-perturb))*sd,-3.0,3.0)
+                  bank[0]=champion
+                  bank[1,:3]=[-1.25,2.0,-1.45]
+                  train_seeds=range(436000+2*g,436002+2*g)
+                  jobs=np.repeat(bank,2,axis=0)
+                  score,_=rollout(xml,actor,jobs,list(train_seeds)*len(bank),coach)
+                  earned=score.reshape(-1,2).mean(axis=1)
+                  elite=np.argsort(earned)[-8:]
+                  contender=bank[elite[-1]]
+                  check,rows=evaluate(xml,actor,contender,valid,coach)
+                  q=summarize(rows)
+                  candidate=(q["success"],q["airborne"],float(check.mean()))
+                  if candidate>best:
+                      best=candidate
+                      champion=contender.copy()
+                      (a.out/"jump_policy.json").write_text(json.dumps({
+                        "standing_artifact_run":48121018181,"theta":champion.tolist(),
+                        "channels":CHANNELS,"control_hz":50,"relative_torque_limit":1.0,"crouch_theta":coach.tolist(),"mode":"push with standing-effort handoff on six sagittal hip/knee/ankle actuators", "handoff_parameter":27,"leg_sagittal_strength":STRENGTH
+                      },indent=2)+"\n")
+                  hist.append({"generation":g+1,"validation":q,"score":round(float(check.mean()),4)})
+                  print("JUMP_PROGRESS",json.dumps(hist[-1]),flush=True)
+                  mu=.25*mu+.75*bank[elite].mean(axis=0)
+                  sd=np.maximum(.12,.3*sd+.7*bank[elite].std(axis=0))
+                  if q["success"]>=9 and g>=7:
+                      break
+              _,rows=evaluate(xml,actor,champion,test,coach)
+              EFFORT_HANDOFF=False
+              _,paired=evaluate(xml,actor,champion,test,coach)
+              CONTACT_PHASES=False
+              _,baseline=evaluate(xml,actor,np.asarray(warm["theta"]),test,coach)
+              result={"leg_sagittal_strength":STRENGTH,"crouch_validation_loaded":crouch_best[0],"before":summarize(baseline),"after":summarize(rows),"same_pulse_without_handoff":summarize(paired),"test_rows":rows,
+                      "generations":len(hist),"seconds":round(time.monotonic()-t0,2),"progress":hist}
+              (a.out/"report.json").write_text(json.dumps(result,indent=2,default=lambda x: x.item() if isinstance(x,np.generic) else str(x))+"\n")
+              (a.out/"angelina.xml").write_text(xml+"\n")
+              print("JUMP_FINAL",json.dumps({k:v for k,v in result.items() if k not in ("progress","test_rows")}),flush=True)
+          
+          
+          if __name__=="__main__":
+              main()
+          PY
+          cat > feedback_train/train_jump_impulse.py <<'PY'
+          """Tune contact-gated vertical impulse feedback; never alter the rig or gate."""
+          import json
+          from pathlib import Path
+          import numpy as np
+          import mujoco as mj
+          import torch
+          from stable_baselines3 import PPO
+          import train_jump_contact as j
+          
+          def feedback(e,u,p,t):
+              m,d=e.model,e.state
+              if not hasattr(e,"impulse_j"):
+                  e.impulse_j=np.zeros((3,3,m.nv))
+                  e.rot_j=np.zeros((3,m.nv))
+                  e.pelvis_id=m.body("Pelvis").id
+                  e.gears=np.maximum(1e-5,abs(m.actuator_gear[:,0]))
+                  e.launch_joints=np.concatenate(e.indices[:3])
+              goal=.65+1.05*j.sigmoid(p[0])
+              gain=.18+1.1*j.sigmoid(p[1])
+              mix=.10+.84*j.sigmoid(p[2])
+              duration=.07+.2*j.sigmoid(p[3])
+              if t>duration:return u
+              feet,hit=e._contacts()
+              if hit or not feet.any():return u
+              mj.mj_subtreeVel(m,d)
+              v=d.subtree_linvel[e.pelvis_id]
+              com=d.subtree_com[e.pelvis_id]
+              ramp=min(1.,t/.045)*min(1.,(duration-t)/.035)
+              error=max(0.,goal-v[1])
+              if error==0:return u
+              ids=np.flatnonzero(feet)
+              for i in ids:mj.mj_jacGeom(m,d,e.impulse_j[int(i)],e.rot_j,e.soles[int(i)])
+              mj.mj_jacSubtreeCom(m,d,e.impulse_j[2],e.pelvis_id)
+              J=(e.impulse_j[2]-e.impulse_j[ids].mean(axis=0))[:,e.vidx]
+              center=d.geom_xpos[np.asarray(e.soles)[ids]].mean(axis=0)
+              xy=np.clip(-4.2*(com[[0,2]]-center[[0,2]])-1.6*v[[0,2]],-1.8,1.8)*j.sigmoid(p[4])
+              wish=np.array([xy[0],9.81*gain*min(error,1.30),xy[1]])
+              drive=np.clip((J.T@wish)*m.body_mass.sum()/e.gears,-.88,.88)
+              a=u.copy();k=e.launch_joints
+              a[k]=(1.-.67*mix*ramp)*u[k]+mix*ramp*drive[k]
+              assert np.isfinite(a).all() and not np.any(d.xfrc_applied) and not np.any(d.qfrc_applied)
+              return a
+          
+          def summary(rows):
+              q=j.summarize(rows)
+              flight=[r for r in rows if r["air"]>0]
+              q["fully_unloaded"]=len(flight)
+              q["median_vertical_speed_at_release"]=round(float(np.median([r["departure_com_up"] for r in flight])),4) if flight else None
+              q["best_post_takeoff_height_cm"]=round(100*max(r["rise"] for r in rows),2)
+              return q
+          
+          def main():
+              torch.set_num_threads(1)
+              j.STRENGTH=1.
+              x=Path("corrected/angelina_capsule_corrected.xml").read_text()
+              actor=PPO.load("stand/balance_policy.zip",device="cpu")
+              prior=json.loads(Path("loaded/jump_policy.json").read_text())
+              base=np.asarray(prior["theta"])
+              coach=np.asarray(prior["crouch_theta"])
+              assert base.shape==(28,)
+              def objective(rows):
+                  s=summary(rows)
+                  return s["success"],s["airborne"],s["landed_after_qualified_air"],s["median_height_cm"],s["median_vertical_speed_at_release"] or -1.
+              def evaluate(p,seeds): return j.evaluate(x,actor,p,seeds,coach)[1]
+              test=tuple(range(831000,831050));val=tuple(range(830000,830012))
+              before=evaluate(base,test)
+              top=objective(evaluate(base,val));winner=None
+              rng=np.random.default_rng(45972);mean=np.zeros(5);spread=np.ones(5)*1.25
+              hist=[]
+              j.IMPULSE=feedback
+              for g in range(18):
+                  bank=np.clip(np.vstack((mean,mean+rng.normal(0,1,(14,5))*spread)),-3,3)
+                  weights=np.stack([np.r_[base,p] for p in bank])
+                  train=range(840000+3*g,840003+3*g)
+                  _,rows=j.rollout(x,actor,np.repeat(weights,3,axis=0),list(train)*len(weights),coach)
+                  ranked=sorted(range(len(bank)),key=lambda i:objective(rows[i*3:i*3+3]))[-5:]
+                  candidate=bank[ranked[-1]]
+                  val_rows=evaluate(np.r_[base,candidate],val)
+                  q=objective(val_rows)
+                  if q>top:
+                      top=q;winner=candidate.copy()
+                  mean=.25*mean+.75*bank[ranked].mean(axis=0)
+                  spread=np.maximum(.20,.40*spread+.60*bank[ranked].std(axis=0))
+                  hist.append(dict(generation=g+1,validation=summary(val_rows)))
+                  if g%3==0: print("JUMP_IMPULSE_PROGRESS",json.dumps(hist[-1]),flush=True)
+              if winner is None:j.IMPULSE=None
+              after=evaluate(np.r_[base,winner] if winner is not None else base,test)
+              result=dict(strict_gate_unchanged=True,leg_strength=1.0,search_candidates=270,
+                          selected_feedback=winner.tolist() if winner is not None else None,
+                          before=summary(before),after=summary(after))
+              out=Path("jump_results");out.mkdir()
+              (out/"report.json").write_text(json.dumps(dict(summary=result,history=hist,rows=after),default=lambda x:x.item() if isinstance(x,np.generic) else str(x)))
+              print("JUMP_GROUND_IMPULSE_FINAL",json.dumps(result),flush=True)
+          if __name__=="__main__":main()
+          PY
+          python -m py_compile feedback_train/train_jump_contact.py feedback_train/train_jump_impulse.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - name: Verify initial checkpoint
+        run: python -u feedback_train/train_jump_contact.py stand/balance_policy.zip loaded/jump_policy.json --strength ${{ matrix.leg_strength }} --smoke
+      - name: Test learned vertical impulse and real landing
+        run: python -u feedback_train/train_jump_impulse.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-jump-ground-impulse
+          path: jump_results/
+          if-no-files-found: ignore
+          retention-days: 14
