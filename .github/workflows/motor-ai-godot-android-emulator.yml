@@ -73,6 +73,10 @@ jobs:
           unzip -jo templates.zip templates/android_debug.apk -d "$PWD" >/dev/null
           unzip -Z1 android_debug.apk >runtime-results/template-entries.txt
           grep -q '^lib/x86_64/' runtime-results/template-entries.txt
+          # Package the same NDK C++ runtime as the extension, only once.
+          if grep -Fxq 'lib/x86_64/libc++_shared.so' runtime-results/template-entries.txt; then
+            zip -qd android_debug.apk 'lib/x86_64/libc++_shared.so'
+          fi
           mkdir -p "$HOME/.config/godot" project/.godot project/bin/editor
           cp compiled_reference/project/bin/linux/* project/bin/editor/
           test -x "$JAVA_HOME/bin/java"
@@ -137,7 +141,7 @@ jobs:
           timeout 150 "$godot" --headless --path "$PWD/project" --verbose --export-debug Android "$PWD/unsigned.apk" 2>&1 | tee runtime-results/export.txt
           unzip -Z1 unsigned.apk >runtime-results/apk-entries.txt
           for name in life_physics mujoco c++_shared; do
-            grep -Fqx "lib/x86_64/lib$name.so" runtime-results/apk-entries.txt
+            test "$(grep -Fxc "lib/x86_64/lib$name.so" runtime-results/apk-entries.txt)" -eq 1
           done
           grep -Fxq "assets/angelina.xml" runtime-results/apk-entries.txt
           tools="$ANDROID_HOME/build-tools/35.0.1"
