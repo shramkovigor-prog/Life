@@ -1,0 +1,275 @@
+name: Angelina - distill physical support transfer examples
+on:
+  push:
+    branches: [motor-ai-walk-distill-transfer]
+    paths: ['.github/workflows/motor-ai-walk-distill-transfer.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-walk-foot-tracking
+          run-id: 48260289170
+          github-token: ${{github.token}}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-lift-mirror
+          run-id: 48133339366
+          github-token: ${{github.token}}
+          path: lift
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-support-v4
+          run-id: 48180487955
+          github-token: ${{github.token}}
+          path: warm
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-walk-unified-phase
+          run-id: 48295776552
+          github-token: ${{github.token}}
+          path: unified
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-walk-support-examples
+          run-id: 48317189144
+          github-token: ${{github.token}}
+          path: teacher
+      - run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("feedback_train/night_locomotion.py")
+          s=p.read_text()
+          a='use_guide=not self.foot_lifted and (self.mode!="run" or self.progress_count==0)'
+          assert s.count(a)==1
+          p.write_text(s.replace(a,'use_guide=not getattr(self,"unified",False) and not self.foot_lifted and (self.progress_count==0 or getattr(self,"rearm",False))'))
+          PY
+          cat > feedback_train/walk_distill_transfer.py <<'PY'
+          from pathlib import Path
+          from functools import partial
+          import json,time
+          import numpy as np
+          import torch
+          from gymnasium.spaces import Box
+          from stable_baselines3 import PPO
+          from stable_baselines3.common.callbacks import BaseCallback
+          from stable_baselines3.common.vec_env import SubprocVecEnv
+          from night_locomotion import Course,FrozenLift
+          from night_recovery import VAL,TEST
+          
+          EXTRA=10
+          def frozen_unified(net):
+              p=net.policy
+              ll=[x for x in p.mlp_extractor.policy_net if isinstance(x,torch.nn.Linear)]+[p.action_net]
+              layers=[(x.weight.detach().cpu().numpy().copy(),x.bias.detach().cpu().numpy().copy()) for x in ll]
+              def act(obs):
+                  x=np.asarray(obs,np.float32)
+                  for i,(weight,bias) in enumerate(layers):
+                      x=weight@x+bias
+                      if i<len(layers)-1:x=np.tanh(x)
+                  return np.clip(x,-1,1)
+              sample=np.random.default_rng(311).normal(0,.3,(7,int(net.observation_space.shape[0]))).astype(np.float32)
+              np.testing.assert_allclose([act(x) for x in sample],net.predict(sample,deterministic=True)[0],atol=2e-6,rtol=2e-6)
+              return act
+          def features(e,feet):
+              side=e.side
+              support=1-side
+              loads=e._load()
+              a=e.state.subtree_com[e.body]
+              sole=e._sole_xy()[support]
+              dt=min(1.,max(0.,(e.count-e.phase_start)*e.dt/.85))
+              sign=-1. if side else 1.
+              x=np.array([float(e.progress_count==0),float(e.foot_lifted),dt,float(e.held*e.dt/.18),
+                          float(feet[support]),float(loads[support]/max(.05,loads.sum())),5*sign*(a[0]-sole[0]),
+                          5*(a[2]-sole[1]),2*sign*e.state.qvel[0],-2*e.state.qvel[2]],np.float32)
+              return np.clip(x,-4.,4.)
+          
+          class UnifiedCourse(Course):
+              def __init__(self,xml,training=False):
+                  super().__init__(xml,"walk",None,training)
+                  self.unified=True
+                  self.observation_space=Box(-np.inf,np.inf,(149+EXTRA,),dtype=np.float32)
+              def task_obs(self,feet):
+                  return np.concatenate((super().task_obs(feet),features(self,feet)))
+              def step(self,a):
+                  prior=float(self.state.qpos[2])
+                  obs,r,d,t,z=super().step(a)
+                  if self.training_mode and not (d or t):
+                      advance=float(np.clip(prior-self.state.qpos[2],-.022,.022))
+                      r+=3.*advance
+                  return obs,float(r),d,t,z
+          
+          def demonstrations(xml,lift,continuation):
+              env=Course(xml,"walk",lift)
+              xs,ys=[],[]; cases=0
+              for i in range(144):
+                  obs,_=env.reset(seed=330000+i,options={"side":i%2})
+                  a_x,a_y=[],[]
+                  while True:
+                      a=lift(env.guide_obs(env._contacts()[0])) if not env.foot_lifted else continuation(obs)
+                      a_x.append(np.concatenate((obs,features(env,env._contacts()[0]))))
+                      a_y.append(a.copy())
+                      obs,_,done,cut,z=env.step(a)
+                      if env.progress_count>=1 and not (done or cut):
+                          xs.extend(a_x);ys.extend(a_y);cases+=1;break
+                      if done or cut:break
+              assert cases>=35,cases
+              return torch.tensor(np.asarray(xs),dtype=torch.float32),torch.tensor(np.asarray(ys),dtype=torch.float32),cases
+          
+          def initialize(net,old):
+              target=net.policy.state_dict()
+              source=old.policy.state_dict()
+              assert set(target)==set(source)
+              expanded=0
+              for k,v in target.items():
+                  s=source[k]
+                  if s.shape==v.shape:v.copy_(s)
+                  else:
+                      assert len(v.shape)==2 and v.shape[0]==s.shape[0] and v.shape[1]==s.shape[1]+EXTRA,(k,v.shape,s.shape)
+                      v.zero_();v[:,:s.shape[1]].copy_(s);expanded+=1
+              assert expanded==2,expanded
+              net.policy.load_state_dict(target)
+          
+          def evaluate(xml,policy,seeds,lift=None):
+              if lift is None:env=TransferCourse(xml)
+              else:
+                  env=Course(xml,"walk",lift)
+                  env.rearm=True
+              rows=[]
+              for i,seed in enumerate(seeds):
+                  obs,_=env.reset(seed=seed,options={"side":i%2})
+                  while True:
+                      obs,_,d,t,z=env.step(policy(obs))
+                      if d or t:break
+                  marks=z["footfalls"]
+                  gaps=[b["seconds"]-a["seconds"] for a,b in zip(marks,marks[1:])]
+                  good=len(marks)==4 and z["success"] and max(gaps)<=.85 and z["speed_m_s"]>=.24 and all(a["side"]!=b["side"] for a,b in zip(marks,marks[1:]))
+                  rows.append(dict(seed=seed,side=i%2,qualified=good,**z))
+              stats=dict(trials=len(rows),steps=[sum(r["completed_steps"]>=n for r in rows) for n in range(1,5)],
+                         qualified=sum(r["qualified"] for r in rows),qualified_by_side=[sum(r["qualified"] and r["side"]==s for r in rows) for s in (0,1)],
+                         mean_speed_m_s=float(np.mean([r["speed_m_s"] for r in rows])),
+                       early_transfers=sum(r.get("early_transfer",False) for r in rows),
+                       early_transfers_by_side=[sum(r.get("early_transfer",False) and r["side"]==j for r in rows) for j in (0,1)],
+                       median_early_gain_m=float(np.median([r.get("early_gain_m",0.) for r in rows])))
+              return stats,rows
+          
+          class TransferCourse(UnifiedCourse):
+              def reset(self,*,seed=None,options=None):
+                  self.front=None; self.started_at=None; self.initial=None; self.last_com=None
+                  self.dwell=0;self.mech=False;self.gain=0.
+                  return super().reset(seed=seed,options=options)
+              def step(self,a):
+                  side=self.side; phase=self.progress_count
+                  prev=self.state.subtree_com[self.body].copy()
+                  obs,r,end,cut,z=super().step(a)
+                  feet,hit=self._contacts()
+                  xy=self._sole_xy()
+                  com=self.state.subtree_com[self.body]
+                  if self.front is None and phase==0 and self.goal_mark and feet.all():
+                      self.front=side;self.started_at=self.count;self.initial=xy.copy()
+                      self.gap0=float(com[2]-xy[self.front,1])
+                  if self.front is not None and (self.count-self.started_at)*self.dt<=.70:
+                      front=self.front
+                      vel=(prev-com)/self.dt
+                      rel=com[[0,2]]-xy[front]
+                      cap=float(rel[1]-.24*vel[2])
+                      load=self._load()
+                      frac=float(load[front]/max(.001,load.sum()))
+                      slip=float(np.linalg.norm(xy-self.initial,axis=1).max())
+                      self.gain=max(self.gain,self.gap0-float(rel[1]))
+                      good=(not end and not cut and not hit and feet[front] and slip<=.07 and abs(cap)<=.105
+                            and abs(rel[0])<=.135 and frac>=.66 and load[front]>=.54 and vel[2]>=-.025 and self._upright()[1]>.82)
+                      self.dwell=self.dwell+1 if good else 0
+                      self.mech=self.mech or bool(self.dwell*self.dt>=.08-1e-7)
+                  z["early_transfer"]=self.mech
+                  z["early_gain_m"]=self.gain
+                  return obs,r,end,cut,z
+          
+          def load_transfers():
+              z=json.loads(Path("teacher/early_transfer_teacher.json").read_text())
+              cases=[r for r in z["cases"] if r["planned"]["transferred"] and r["planned"]["records"]]
+              assert sorted({r["side"] for r in cases})==[0,1],len(cases)
+              x=[];y=[];sides=[]
+              for case in cases:
+                  for row in case["planned"]["records"]:
+                      x.append(row["obs159"]);y.append(row["target_action"]);sides.append(case["side"])
+              x=torch.tensor(x,dtype=torch.float32);y=torch.tensor(y,dtype=torch.float32)
+              assert x.shape[1]==159 and y.shape[1]==39
+              sid=np.asarray(sides)
+              ix=[torch.from_numpy(np.where(sid==side)[0]) for side in (0,1)]
+              return x,y,ix,len(cases)
+          
+          def choosing(r,min_first):
+              return (r["qualified"],*reversed(r["steps"][1:]),r["steps"][0]>=min_first,
+                      r["early_transfers"],r["steps"][0],r["median_early_gain_m"])
+          
+          def main():
+              torch.set_num_threads(1)
+              torch.manual_seed(142016)
+              xml=Path("warm/angelina.xml").read_text()
+              guide=FrozenLift(PPO.load("lift/lift_policy.zip",device="cpu"))
+              old=FrozenLift(PPO.load("previous/policy.zip",device="cpu"))
+              X,Y,n=demonstrations(xml,guide,old)
+              TX,TY,by_side,transfer_cases=load_transfers()
+              init=PPO.load("unified/policy.zip",device="cpu")
+              base,_=evaluate(xml,frozen_unified(init),TEST)
+              anchor,_=evaluate(xml,frozen_unified(init),VAL)
+              print("WALK_DISTILL_BASELINE",json.dumps(base),flush=True)
+              min_first=max(1,anchor["steps"][0]-2)
+              out=Path("walk_results");out.mkdir()
+              init.save(out/"policy.zip")
+              best=choosing(anchor,min_first)
+              rng=torch.Generator().manual_seed(142017)
+              for weight in (.16,.32,.50):
+                  model=PPO.load("unified/policy.zip",device="cpu")
+                  p=model.policy
+                  opt=torch.optim.Adam(list(p.mlp_extractor.policy_net.parameters())+list(p.action_net.parameters()),lr=2.1e-4)
+                  for epoch in range(18):
+                      for ids in torch.randperm(len(X),generator=rng).split(256):
+                          batch=torch.cat([a[torch.randint(len(a),(48,),generator=rng)] for a in by_side])
+                          left=p.action_net(p.mlp_extractor.forward_actor(X[ids]))
+                          right=p.action_net(p.mlp_extractor.forward_actor(TX[batch]))
+                          l1=torch.nn.functional.smooth_l1_loss(left,Y[ids])
+                          l2=torch.nn.functional.smooth_l1_loss(right,TY[batch])
+                          loss=(1-weight)*l1+weight*l2
+                          opt.zero_grad();loss.backward()
+                          torch.nn.utils.clip_grad_norm_(list(p.mlp_extractor.policy_net.parameters())+list(p.action_net.parameters()),.5)
+                          opt.step()
+                      if epoch in (2,5,8,11,14,17):
+                          val,_=evaluate(xml,frozen_unified(model),VAL)
+                          key=choosing(val,min_first)
+                          print("WALK_DISTILL_PROGRESS",weight,epoch+1,json.dumps(val),flush=True)
+                          if key>best:best=key; model.save(out/"policy.zip")
+              after,rows=evaluate(xml,frozen_unified(PPO.load(out/"policy.zip",device="cpu")),TEST)
+              report=dict(baseline=base,after=after,passed=after["qualified"]>=75 and min(after["qualified_by_side"])>=35,
+                          teacher_cases=transfer_cases,teacher_actions=len(TX),first_step_examples=n,one_actor=True,trajectory_playback=False,external_assistance=False)
+              print("WALK_DISTILL_FINAL",json.dumps(report),flush=True)
+              (out/"report.json").write_text(json.dumps(dict(summary=report,holdout=rows),indent=2))
+          if __name__=="__main__":main()
+          PY
+          python -m py_compile feedback_train/night_locomotion.py feedback_train/walk_distill_transfer.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - run: python -u feedback_train/walk_distill_transfer.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-walk-distill-transfer
+          path: walk_results/
+          if-no-files-found: ignore
+          retention-days: 14
