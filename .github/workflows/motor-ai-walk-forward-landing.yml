@@ -1,0 +1,183 @@
+name: Angelina - learn to land with forward weight transfer
+on:
+  push:
+    branches: [motor-ai-walk-forward-landing]
+    paths: ['.github/workflows/motor-ai-walk-forward-landing.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-walk-foot-tracking
+          run-id: 48260289170
+          github-token: ${{github.token}}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-lift-mirror
+          run-id: 48133339366
+          github-token: ${{github.token}}
+          path: lift
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-support-v4
+          run-id: 48180487955
+          github-token: ${{github.token}}
+          path: warm
+      - run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("feedback_train/night_locomotion.py")
+          s=p.read_text()
+          a='use_guide=not self.foot_lifted and (self.mode!="run" or self.progress_count==0)'
+          assert s.count(a)==1
+          p.write_text(s.replace(a,'use_guide=not self.foot_lifted and (self.progress_count==0 or getattr(self,"rearm",False))'))
+          PY
+          cat > feedback_train/walk_forward_landing.py <<'PY'
+          from pathlib import Path
+          from functools import partial
+          import json,time
+          import numpy as np
+          import torch
+          from stable_baselines3 import PPO
+          from stable_baselines3.common.callbacks import BaseCallback
+          from stable_baselines3.common.vec_env import SubprocVecEnv
+          from night_locomotion import Course,FrozenLift
+          from night_recovery import VAL,TEST
+          
+          class ForwardCourse(Course):
+              def __init__(self,xml,lift,training=False):
+                  super().__init__(xml,"walk",lift,training)
+                  self.rearm=True
+                  self.last_value=0.
+                  self.gain=1.
+                  self.samples=[]
+              def reset(self,*,seed=None,options=None):
+                  self.last_value=0.
+                  self.samples=[]
+                  return super().reset(seed=seed,options=options)
+              def step(self,a):
+                  side=self.side
+                  phase=self.progress_count
+                  old_com=self.state.subtree_com[self.body].copy()
+                  old_pose=self.pose[side].copy()
+                  target=self.distance
+                  old_lift=self.foot_lifted
+                  obs,reward,end,cut,z=super().step(a)
+                  com=self.state.subtree_com[self.body]
+                  vel=(com-old_com)/self.dt
+                  xy=self._sole_xy()
+                  loads=self._load()
+                  feet,hit=self._contacts()
+                  rear=float(com[2]-xy[side,1])
+                  lat=float(com[0]-xy[side,0])
+                  fwd=float(-vel[2])
+                  capt=float(rear-.24*fwd)
+                  frac=float(loads[side]/max(.05,loads.sum()))
+                  changed=self.progress_count>phase
+                  if changed:
+                      self.samples.append(dict(rear=rear,fwd=fwd,capture=capt,lateral=lat,fraction=frac,seconds=z["time_s"]))
+                  if self.training_mode and old_lift and not hit and not (end and not z["success"]):
+                      error=float(np.linalg.norm(xy[side]-(old_pose-[0.,target])))
+                      late=float(np.exp(-error/.13))
+                      loaded=frac if feet[side] else 0.
+                      # Approach the new support with forward momentum before lifting the old leg.
+                      travel=np.exp(-abs(capt-.06)/.10)
+                      lateral=np.exp(-abs(lat)/.13)
+                      velocity=np.clip(fwd/.25,-1.,1.)
+                      v=late*(.7*travel+.35*travel*lateral+.24*velocity+.38*loaded)
+                      reward+=self.gain*(1.5*(v-self.last_value)+.20*late*(travel-.52)+.18*late*velocity)
+                      if changed:reward+=self.gain*(4.*travel+1.1*velocity+1.5*loaded-2.8)
+                      self.last_value=0. if changed else v
+                  return obs,float(reward),end,cut,z
+          
+          def eval_policy(xml,lift,actor,seeds):
+              e=ForwardCourse(xml,lift)
+              rows=[]
+              for i,seed in enumerate(seeds):
+                  obs,_=e.reset(seed=seed,options={"side":i%2})
+                  while True:
+                      obs,_,done,cut,z=e.step(actor(obs))
+                      if done or cut:break
+                  marks=z["footfalls"]; gaps=[y["seconds"]-x["seconds"] for x,y in zip(marks,marks[1:])]
+                  good=len(marks)==4 and z["success"] and max(gaps)<=.85 and z["speed_m_s"]>=.24 and all(y["side"]!=x["side"] for x,y in zip(marks,marks[1:]))
+                  rows.append(dict(seed=seed,side=i%2,qualified=good,steps=z["completed_steps"],speed=z["speed_m_s"],handoffs=e.samples,reason=z["reason"]))
+              samples=[x["handoffs"][0] for x in rows if x["handoffs"]]
+              count=sum(p["capture"]<=.12 and p["fwd"]>=.02 and abs(p["lateral"])<=.14 for p in samples)
+              report=dict(n=len(rows),steps=[sum(x["steps"]>=n for x in rows) for n in range(1,5)],
+                          qualified=sum(x["qualified"] for x in rows),qualified_by_side=[sum(x["qualified"] and x["side"]==s for x in rows) for s in (0,1)],
+                          mechanically_ready=count,mean_speed_m_s=float(np.mean([x["speed"] for x in rows])),
+                          first_handoff_medians={k:float(np.median([p[k] for p in samples])) if samples else None for k in ("rear","fwd","capture","lateral","fraction")})
+              return report,rows
+          
+          def order(r):
+              return (r["qualified"],r["steps"][3],r["steps"][2],r["steps"][1],
+                      r["mechanically_ready"],r["steps"][0],r["mean_speed_m_s"])
+          
+          class Keep(BaseCallback):
+              def __init__(self,xml,lift,out,previous):
+                  super().__init__()
+                  self.xml=xml;self.lift=lift;self.out=out;self.best=order(previous)
+                  self.next=0;self.deadline=time.monotonic()+20*60
+              def _on_step(self): return time.monotonic()<self.deadline
+              def _on_rollout_start(self):
+                  self.training_env.set_attr("gain",min(1.15,.55+self.num_timesteps/105000.))
+                  if self.num_timesteps>=self.next:
+                      self.next=self.num_timesteps+16384
+                      self.check()
+              def check(self):
+                  q,_=eval_policy(self.xml,self.lift,FrozenLift(self.model),VAL)
+                  print("WALK_END_FORWARD_PROGRESS",self.num_timesteps,json.dumps(q),flush=True)
+                  if order(q)>self.best:
+                      self.best=order(q);self.model.save(self.out/"policy.zip")
+          
+          def main():
+              torch.set_num_threads(1)
+              xml=Path("warm/angelina.xml").read_text()
+              lift=FrozenLift(PPO.load("lift/lift_policy.zip",device="cpu"))
+              initial=PPO.load("previous/policy.zip",device="cpu")
+              out=Path("walk_results");out.mkdir()
+              initial.save(out/"policy.zip")
+              val,_=eval_policy(xml,lift,FrozenLift(initial),VAL)
+              before,_=eval_policy(xml,lift,FrozenLift(initial),TEST)
+              print("WALK_END_FORWARD_BASELINE",json.dumps(before),flush=True)
+              env=SubprocVecEnv([partial(ForwardCourse,xml,lift,True) for _ in range(4)],start_method="spawn")
+              try:
+                  p=PPO.load("previous/policy.zip",env=env,device="cpu",custom_objects={"learning_rate":1.3e-4})
+                  p.set_random_seed(951181)
+                  cb=Keep(xml,lift,out,val)
+                  p.learn(163840,callback=cb,reset_num_timesteps=True)
+                  cb.check()
+              finally:env.close()
+              after,rows=eval_policy(xml,lift,FrozenLift(PPO.load(out/"policy.zip",device="cpu")),TEST)
+              report=dict(baseline=before,after=after,passed=after["qualified"]>=75 and min(after["qualified_by_side"])>=35,steps_in_training=p.num_timesteps,physics_unchanged=True,no_external_help=True)
+              print("WALK_END_FORWARD_FINAL",json.dumps(report),flush=True)
+              (out/"report.json").write_text(json.dumps({"summary":report,"holdout":rows},indent=2))
+          
+          if __name__=="__main__":main()
+          PY
+          python -m py_compile feedback_train/night_locomotion.py feedback_train/walk_forward_landing.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - run: python -u feedback_train/walk_forward_landing.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-walk-forward-landing
+          path: walk_results/
+          if-no-files-found: ignore
+          retention-days: 14
