@@ -1,0 +1,311 @@
+name: Angelina - train measured weight transfer before second swing
+on:
+  push:
+    branches: [motor-ai-second-step-load]
+    paths: ['.github/workflows/motor-ai-second-step-load.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-precontact
+          run-id: 48185915834
+          github-token: ${{github.token}}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-lift-mirror
+          run-id: 48133339366
+          github-token: ${{github.token}}
+          path: lift
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-support-v4
+          run-id: 48180487955
+          github-token: ${{github.token}}
+          path: warm
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-chain-touch
+          run-id: 48208263795
+          github-token: ${{github.token}}
+          path: phase
+      - run: |
+          cat > feedback_train/night_precontact.py <<'PY'
+          """Learn to approach contact states that the frozen recovery can actually balance."""
+          from functools import partial
+          from pathlib import Path
+          import json
+          import torch
+          from stable_baselines3 import PPO
+          from stable_baselines3.common.callbacks import BaseCallback
+          from stable_baselines3.common.vec_env import SubprocVecEnv
+          from night_recovery import Recovery, assess, brief, rank, VAL, TEST
+          from night_locomotion import Course, FrozenLift
+          
+          class FrozenRecovery(FrozenLift):
+           def predict(self, obs, deterministic=True):
+              return self(obs), None
+
+          class LandingAware(Recovery):
+           def __init__(self, xml, guide, recovery):
+              super().__init__(xml, guide, [], True)
+              self.recovery = recovery
+              self.difficulty = 1.
+          
+           def reset(self, *, seed=None, options=None):
+              return Course.reset(self, seed=seed, options=options)
+          
+           def step(self, act):
+              obs,reward,done,cut,info=Course.step(self,act)
+              if done or cut or not self.goal_mark:
+                  return obs,reward,done,cut,info
+              sample={"base":self.base.copy()}
+              obs=self.arm(sample)
+              self.training_mode=False
+              try:
+                  for _ in range(111):
+                      obs,_,end,timeout,result=Recovery.step(self,self.recovery(obs))
+                      if end or timeout: break
+              finally:
+                  self.training_mode=True
+              bonus=(11. if result["success"] else -3. if result["status"]=="fall" else -1.)
+              bonus+=3.*min(result["hold_s"]/.60,1.)
+              return obs,reward+bonus,True,False,dict(info,recovery=result)
+          
+          class KeepBest(BaseCallback):
+           def __init__(self,xml,guide,recovery,path,baseline):
+              super().__init__()
+              self.xml,self.guide,self.recovery,self.path=xml,guide,recovery,path
+              self.best=rank(baseline)
+              self.next=0
+          
+           def _on_step(self): return True
+          
+           def _on_rollout_start(self):
+              if self.num_timesteps>=self.next:
+                  self.next=self.num_timesteps+16384
+                  self.check()
+          
+           def check(self):
+              v=assess(self.xml,self.guide,self.model,self.recovery,[],VAL)
+              print("APPROACH_PROGRESS",self.num_timesteps,json.dumps(brief(v)),flush=True)
+              if rank(v)>self.best:
+                  self.best=rank(v)
+                  self.model.save(self.path)
+          
+          def main():
+           torch.set_num_threads(1)
+           xml=Path("warm/angelina.xml").read_text()
+           guide=FrozenLift(PPO.load("lift/lift_policy.zip",device="cpu"))
+           recovery=FrozenRecovery(PPO.load("warm/recovery.zip",device="cpu"))
+           old=PPO.load("previous/approach.zip",device="cpu")
+           v=assess(xml,guide,old,recovery,[],VAL)
+           old_holdout=assess(xml,guide,old,recovery,[],TEST)
+           print("APPROACH_BASELINE",json.dumps(brief(old_holdout)),flush=True)
+           out=Path("approach_results")
+           out.mkdir(exist_ok=True)
+           old.save(out/"approach.zip")
+           env=SubprocVecEnv([partial(LandingAware,xml,guide,recovery) for _ in range(4)],start_method="spawn")
+           try:
+              check=KeepBest(xml,guide,recovery,out/"approach.zip",v)
+              net=PPO.load("phase/continuation.zip",env=env,device="cpu",custom_objects={"learning_rate":8e-5})
+              net.set_random_seed(618246)
+              net.learn(524288,callback=check,reset_num_timesteps=True)
+              check.check()
+           finally:
+              env.close()
+           trained=PPO.load(out/"approach.zip",device="cpu")
+           q=assess(xml,guide,trained,recovery,[],TEST,trace=True)
+           walk=None
+           if q["success"]>=75 and min(q["left"],q["right"])>=35:
+              walk=assess(xml,guide,trained,recovery,[],TEST,4,trace=True)
+           (out/"report.json").write_text(json.dumps({"baseline":old_holdout,"single_step":q,"four_steps":walk},indent=2)+"\n")
+           print("APPROACH_FINAL",json.dumps({"baseline":brief(old_holdout),"single_step":brief(q),"four_steps":brief(walk) if walk else None}),flush=True)
+          
+          if __name__=="__main__":
+           main()
+          PY
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("feedback_train/night_locomotion.py")
+          s=p.read_text()
+          old='use_guide=not self.foot_lifted and (self.mode!="run" or self.progress_count==0)'
+          assert s.count(old)==1
+          s=s.replace(old,'use_guide=getattr(self,"allow_frozen_lift",True) and not self.foot_lifted and (self.mode!="run" or self.progress_count==0)')
+          old='        if first_mark:reward+=3.'
+          assert s.count(old)==1
+          s=s.replace(old,'        if self.training_mode and not getattr(self,"allow_frozen_lift",True) and not self.foot_lifted:\n            value=float(np.clip(fraction,0.,1.))*bool(feet[stance])+8.*min(clearance,.035)\n            reward+=.65*(value-self.continuation_lift_potential)+.025*value\n            self.continuation_lift_potential=value\n        if first_mark:reward+=3.')
+          diagnostic='        if first_mark:reward+=3.'
+          assert s.count(diagnostic)==1
+          s=s.replace(diagnostic,"        if not getattr(self,\"allow_frozen_lift\",True):\n            if self.foot_lifted:\n                close=float(np.exp(-target_error/.045))\n                loaded=float(np.clip(pressure[swing]/.16,0.,1.))*bool(feet[swing] and feet[stance])\n                value=2.*close+.55*close*loaded\n                if self.training_mode:\n                    reward+=1.7*(value-self.touch_potential)+.06*close*loaded\n                self.touch_potential=value\n                self.nearest_lift_error=min(self.nearest_lift_error,target_error)\n                if feet[swing] and clearance<.009:\n                    self.nearest_recontact_error=min(self.nearest_recontact_error,target_error)\n        if first_mark:reward+=3.")
+          hook='        if first_mark:reward+=3.'
+          assert s.count(hook)==1
+          s=s.replace(hook,"        if not getattr(self,\"allow_frozen_lift\",True):\n            qualified=bool(feet.all() and pressure[stance]>=.55 and fraction>=.78 and upright>=.86)\n            if qualified:\n                self.weight_streak+=1\n                self.best_weight_streak=max(self.best_weight_streak,self.weight_streak)\n            else:\n                self.weight_streak=0\n            if self.training_mode and not self.foot_lifted:\n                com=d.subtree_com[self.body,[0,2]]\n                target=xy[stance].copy()\n                target[1]+=.015\n                er=float(np.linalg.norm((com-target)*[1.25,1.0]))\n                closeness=float(np.exp(-er/.09))\n                stable=float(np.clip(fraction,0.,1.))*bool(feet[stance])\n                potential=2.7*closeness+1.8*stable+.65*bool(feet.all())\n                reward+=1.4*(potential-self.transfer_reward_last)+.048*closeness*stable\n                reward+=.55*float(self.weight_streak==4)\n                reward-=.035*float(not feet[stance])\n                self.transfer_reward_last=potential\n        if first_mark:reward+=3.")
+          p.write_text(s)
+          PY
+          cat > feedback_train/night_chain.py <<'PY'
+          """Learn continuation starting from a genuine successful first step."""
+          from functools import partial
+          from pathlib import Path
+          import json,time
+          import numpy as np
+          import torch
+          from stable_baselines3 import PPO
+          from stable_baselines3.common.callbacks import BaseCallback
+          from stable_baselines3.common.vec_env import SubprocVecEnv
+          from night_recovery import Recovery, find_touch, VAL, TEST
+          from night_locomotion import Course, FrozenLift
+          from night_precontact import FrozenRecovery, LandingAware
+          
+          def result(e, approach, recovery):
+              touch=find_touch(e,approach)
+              if touch is None: return False,"no_touch"
+              obs=e.arm(touch)
+              for _ in range(111):
+                  obs,_,done,cut,z=Recovery.step(e,recovery(obs))
+                  if done or cut: break
+              return z["success"],z["status"]
+          
+          def advance(e):
+              e.allow_frozen_lift=False
+              e.continuation_lift_potential=0.
+              e.touch_potential=0.; e.nearest_lift_error=float('inf'); e.nearest_recontact_error=float('inf')
+              e.weight_streak=0; e.best_weight_streak=0; e.transfer_reward_last=0.
+              e.side=1-e.side
+              e.count=0
+              e.base=e.state.qpos[[0,2]].copy()
+              e.sole_start=e._sole_xy().copy()
+              e.setup_target(first=False)
+              return e.task_obs(e._contacts()[0])
+          
+          class Continuation(LandingAware):
+              def __init__(self,xml,guide,recovery,first):
+                  super().__init__(xml,guide,recovery)
+                  self.first=first
+                  self.stride_scale=.45
+          
+              def reset(self,*,seed=None,options=None):
+                  if seed is not None or not hasattr(self,"training_rng"):
+                      self.training_rng=np.random.default_rng(seed)
+                  self.training_mode=False
+                  for _ in range(64):
+                      # Disjoint from the validation and public hold-out seed bands.
+                      start=int(self.training_rng.integers(800_000,800_000_000))
+                      self.allow_frozen_lift=True
+                      Course.reset(self,seed=start,options={"side":start%2})
+                      ok,_=result(self,self.first,self.recovery)
+                      if ok:
+                          advance(self)
+                          self.distance=.075+(self.distance-.075)*self.stride_scale
+                          self.training_mode=True
+                          return self.task_obs(self._contacts()[0]),{}
+                  raise RuntimeError("No genuine successful first step available in curriculum")
+          
+          def evaluate(xml,guide,first,recovery,continuation,seeds):
+              e=Recovery(xml,guide,[],False)
+              counts=[0,0,0,0]
+              lifted=[0,0,0,0]
+              by_side=[[0]*4,[0]*4]
+              failures={}
+              lift_errors=[]; recontact_errors=[]; weight_transfers=0
+              for i,seed in enumerate(seeds):
+                  side=i%2
+                  e.allow_frozen_lift=True
+                  Course.reset(e,seed=seed,options={"side":side})
+                  for k in range(4):
+                      act=first if k==0 else continuation
+                      ok,why=result(e,act,recovery)
+                      lifted[k]+=int(e.foot_lifted)
+                      if k==1:
+                          weight_transfers+=int(e.best_weight_streak>=4)
+                          if np.isfinite(e.nearest_lift_error): lift_errors.append(e.nearest_lift_error)
+                          if np.isfinite(e.nearest_recontact_error): recontact_errors.append(e.nearest_recontact_error)
+                      if not ok:
+                          key=f"{k+1}:{why}"
+                          failures[key]=failures.get(key,0)+1
+                          break
+                      counts[k]+=1
+                      by_side[side][k]+=1
+                      if k<3: advance(e)
+              return {"trials":len(seeds),"steps_at_least":counts,"lifted_at_step":lifted,"by_initial_side":by_side,"failure_stage":failures,
+                      "second_lift_target_error_cm_median":round(float(np.median(lift_errors))*100,2) if lift_errors else None,
+                      "second_recontact_target_error_cm_median":round(float(np.median(recontact_errors))*100,2) if recontact_errors else None,
+                      "second_recontact_count":len(recontact_errors),"second_stable_weight_transfers":weight_transfers}
+          
+          def rank(q):
+              return tuple(reversed(q["steps_at_least"][1:]))+(q["lifted_at_step"][1],q["second_stable_weight_transfers"])
+          
+          class Keep(BaseCallback):
+              def __init__(self,xml,guide,first,recovery,out,baseline):
+                  super().__init__()
+                  self.xml,self.guide,self.first,self.recovery=xml,guide,first,recovery
+                  self.out=out; self.best=rank(baseline); self.next=0; self.deadline=time.monotonic()+22*60
+              def _on_step(self): return time.monotonic()<self.deadline
+              def _on_rollout_start(self):
+                  self.training_env.set_attr('stride_scale',min(1.,.72+self.num_timesteps/125000.))
+                  if self.num_timesteps>=self.next:
+                      self.next=self.num_timesteps+32768
+                      self.check()
+              def check(self):
+                  q=evaluate(self.xml,self.guide,self.first,self.recovery,FrozenRecovery(self.model),VAL)
+                  print("CHAIN_PROGRESS",self.num_timesteps,json.dumps(q),flush=True)
+                  if rank(q)>self.best:
+                      self.best=rank(q)
+                      self.model.save(self.out/"continuation.zip")
+          
+          def main():
+              torch.set_num_threads(1)
+              xml=Path("warm/angelina.xml").read_text()
+              guide=FrozenLift(PPO.load("lift/lift_policy.zip",device="cpu"))
+              recovery=FrozenRecovery(PPO.load("warm/recovery.zip",device="cpu"))
+              init=PPO.load("previous/approach.zip",device="cpu")
+              first=FrozenRecovery(init)
+              warm=PPO.load('phase/continuation.zip',device='cpu')
+              old=FrozenRecovery(warm)
+              baseline=evaluate(xml,guide,first,recovery,old,VAL)
+              test_before=evaluate(xml,guide,first,recovery,old,TEST)
+              print("CHAIN_BASELINE",json.dumps(test_before),flush=True)
+              out=Path("chain_results"); out.mkdir(exist_ok=True)
+              warm.save(out/"continuation.zip")
+              env=SubprocVecEnv([partial(Continuation,xml,guide,recovery,first) for _ in range(4)],start_method="spawn")
+              try:
+                  net=PPO.load("phase/continuation.zip",env=env,device="cpu",custom_objects={"learning_rate":7e-5})
+                  net.set_random_seed(618253)
+                  best=Keep(xml,guide,first,recovery,out,baseline)
+                  net.learn(131072,callback=best,reset_num_timesteps=True)
+                  best.check()
+              finally:
+                  env.close()
+              continuation=FrozenRecovery(PPO.load(out/"continuation.zip",device="cpu"))
+              q=evaluate(xml,guide,first,recovery,continuation,TEST)
+              report={"baseline":test_before,"after":q,"four_step_gate_passed":q["steps_at_least"][3]>=75 and min(s[3] for s in q["by_initial_side"])>=35}
+              (out/"report.json").write_text(json.dumps(report,indent=2)+"\n")
+              print("CHAIN_FINAL",json.dumps(report),flush=True)
+          if __name__=="__main__": main()
+          PY
+          python -m py_compile feedback_train/night_precontact.py feedback_train/night_chain.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - run: python -u feedback_train/night_chain.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-second-step-load
+          path: chain_results/
+          if-no-files-found: ignore
+          retention-days: 14
