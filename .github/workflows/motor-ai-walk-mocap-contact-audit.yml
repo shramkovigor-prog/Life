@@ -1,0 +1,764 @@
+name: Angelina - audit and recalibrate captured foot contact timing
+on:
+  push:
+    branches: [motor-ai-walk-mocap-contact-audit]
+    paths: ['.github/workflows/motor-ai-walk-mocap-contact-audit.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-walk-foot-tracking
+          run-id: 48260289170
+          github-token: ${{github.token}}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-lift-mirror
+          run-id: 48133339366
+          github-token: ${{github.token}}
+          path: lift
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-support-v4
+          run-id: 48180487955
+          github-token: ${{github.token}}
+          path: warm
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-walk-unified-phase
+          run-id: 48295776552
+          github-token: ${{github.token}}
+          path: unified
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-walk-support-geometry
+          run-id: 48350598575
+          github-token: ${{github.token}}
+          path: contact_ref
+      - run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("feedback_train/night_locomotion.py")
+          s=p.read_text()
+          a='use_guide=not self.foot_lifted and (self.mode!="run" or self.progress_count==0)'
+          assert s.count(a)==1
+          p.write_text(s.replace(a,'use_guide=not getattr(self,"unified",False) and not self.foot_lifted and (self.progress_count==0 or getattr(self,"rearm",False))'))
+          PY
+          cat > feedback_train/walk_unified_phase.py <<'PY'
+          from pathlib import Path
+          from functools import partial
+          import json,time
+          import numpy as np
+          import torch
+          from gymnasium.spaces import Box
+          from stable_baselines3 import PPO
+          from stable_baselines3.common.callbacks import BaseCallback
+          from stable_baselines3.common.vec_env import SubprocVecEnv
+          from night_locomotion import Course,FrozenLift
+          from night_recovery import VAL,TEST
+          
+          EXTRA=10
+          def frozen_unified(net):
+              p=net.policy
+              ll=[x for x in p.mlp_extractor.policy_net if isinstance(x,torch.nn.Linear)]+[p.action_net]
+              layers=[(x.weight.detach().cpu().numpy().copy(),x.bias.detach().cpu().numpy().copy()) for x in ll]
+              def act(obs):
+                  x=np.asarray(obs,np.float32)
+                  for i,(weight,bias) in enumerate(layers):
+                      x=weight@x+bias
+                      if i<len(layers)-1:x=np.tanh(x)
+                  return np.clip(x,-1,1)
+              sample=np.random.default_rng(311).normal(0,.3,(7,int(net.observation_space.shape[0]))).astype(np.float32)
+              np.testing.assert_allclose([act(x) for x in sample],net.predict(sample,deterministic=True)[0],atol=2e-6,rtol=2e-6)
+              return act
+          def features(e,feet):
+              side=e.side
+              support=1-side
+              loads=e._load()
+              a=e.state.subtree_com[e.body]
+              sole=e._sole_xy()[support]
+              dt=min(1.,max(0.,(e.count-e.phase_start)*e.dt/.85))
+              sign=-1. if side else 1.
+              x=np.array([float(e.progress_count==0),float(e.foot_lifted),dt,float(e.held*e.dt/.18),
+                          float(feet[support]),float(loads[support]/max(.05,loads.sum())),5*sign*(a[0]-sole[0]),
+                          5*(a[2]-sole[1]),2*sign*e.state.qvel[0],-2*e.state.qvel[2]],np.float32)
+              return np.clip(x,-4.,4.)
+          
+          class UnifiedCourse(Course):
+              def __init__(self,xml,training=False):
+                  super().__init__(xml,"walk",None,training)
+                  self.unified=True
+                  self.observation_space=Box(-np.inf,np.inf,(149+EXTRA,),dtype=np.float32)
+              def task_obs(self,feet):
+                  return np.concatenate((super().task_obs(feet),features(self,feet)))
+              def step(self,a):
+                  prior=float(self.state.qpos[2])
+                  obs,r,d,t,z=super().step(a)
+                  if self.training_mode and not (d or t):
+                      advance=float(np.clip(prior-self.state.qpos[2],-.022,.022))
+                      r+=3.*advance
+                  return obs,float(r),d,t,z
+          
+          def demonstrations(xml,lift,continuation):
+              env=Course(xml,"walk",lift)
+              xs,ys=[],[]; cases=0
+              for i in range(144):
+                  obs,_=env.reset(seed=330000+i,options={"side":i%2})
+                  a_x,a_y=[],[]
+                  while True:
+                      a=lift(env.guide_obs(env._contacts()[0])) if not env.foot_lifted else continuation(obs)
+                      a_x.append(np.concatenate((obs,features(env,env._contacts()[0]))))
+                      a_y.append(a.copy())
+                      obs,_,done,cut,z=env.step(a)
+                      if env.progress_count>=1 and not (done or cut):
+                          xs.extend(a_x);ys.extend(a_y);cases+=1;break
+                      if done or cut:break
+              assert cases>=35,cases
+              return torch.tensor(np.asarray(xs),dtype=torch.float32),torch.tensor(np.asarray(ys),dtype=torch.float32),cases
+          
+          def initialize(net,old):
+              target=net.policy.state_dict()
+              source=old.policy.state_dict()
+              assert set(target)==set(source)
+              expanded=0
+              for k,v in target.items():
+                  s=source[k]
+                  if s.shape==v.shape:v.copy_(s)
+                  else:
+                      assert len(v.shape)==2 and v.shape[0]==s.shape[0] and v.shape[1]==s.shape[1]+EXTRA,(k,v.shape,s.shape)
+                      v.zero_();v[:,:s.shape[1]].copy_(s);expanded+=1
+              assert expanded==2,expanded
+              net.policy.load_state_dict(target)
+          
+          def evaluate(xml,policy,seeds,lift=None):
+              if lift is None:env=UnifiedCourse(xml)
+              else:
+                  env=Course(xml,"walk",lift)
+                  env.rearm=True
+              rows=[]
+              for i,seed in enumerate(seeds):
+                  obs,_=env.reset(seed=seed,options={"side":i%2})
+                  while True:
+                      obs,_,d,t,z=env.step(policy(obs))
+                      if d or t:break
+                  marks=z["footfalls"]
+                  gaps=[b["seconds"]-a["seconds"] for a,b in zip(marks,marks[1:])]
+                  good=len(marks)==4 and z["success"] and max(gaps)<=.85 and z["speed_m_s"]>=.24 and all(a["side"]!=b["side"] for a,b in zip(marks,marks[1:]))
+                  rows.append(dict(seed=seed,side=i%2,qualified=good,**z))
+              stats=dict(trials=len(rows),steps=[sum(r["completed_steps"]>=n for r in rows) for n in range(1,5)],
+                         qualified=sum(r["qualified"] for r in rows),qualified_by_side=[sum(r["qualified"] and r["side"]==s for r in rows) for s in (0,1)],
+                         mean_speed_m_s=float(np.mean([r["speed_m_s"] for r in rows])))
+              return stats,rows
+          
+          def rank(s):return (s["qualified"],*reversed(s["steps"]),s["mean_speed_m_s"])
+          
+          class Review(BaseCallback):
+              def __init__(self,xml,out,key):
+                  super().__init__()
+                  self.xml=xml;self.out=out;self.key=key;self.next=0;self.deadline=time.monotonic()+18*60
+              def _on_step(self):return time.monotonic()<self.deadline
+              def _on_rollout_start(self):
+                  if self.num_timesteps>=self.next:
+                      self.next=self.num_timesteps+16384
+                      self.check()
+              def check(self):
+                  s,_=evaluate(self.xml,frozen_unified(self.model),VAL)
+                  print("WALK_UNIFIED_PROGRESS",self.num_timesteps,json.dumps(s),flush=True)
+                  if rank(s)>self.key:
+                      self.key=rank(s);self.model.save(self.out/"policy.zip")
+          
+          def main():
+              torch.set_num_threads(1)
+              torch.manual_seed(119025)
+              xml=Path("warm/angelina.xml").read_text()
+              lift=FrozenLift(PPO.load("lift/lift_policy.zip",device="cpu"))
+              old=PPO.load("previous/policy.zip",device="cpu")
+              teacher=FrozenLift(old)
+              before,_=evaluate(xml,teacher,TEST,lift)
+              X,Y,n=demonstrations(xml,lift,teacher)
+              out=Path("walk_results");out.mkdir()
+              env=SubprocVecEnv([partial(UnifiedCourse,xml,True) for _ in range(4)],start_method="spawn")
+              try:
+                  net=PPO("MlpPolicy",env,learning_rate=1.3e-4,policy_kwargs=old.policy_kwargs,device="cpu",seed=119025)
+                  initialize(net,old)
+                  actor=net.policy
+                  opt=torch.optim.Adam(list(actor.mlp_extractor.policy_net.parameters())+list(actor.action_net.parameters()),lr=6e-4)
+                  rng=torch.Generator().manual_seed(119026)
+                  val,_=evaluate(xml,frozen_unified(net),VAL)
+                  key=rank(val);net.save(out/"policy.zip")
+                  for ep in range(20):
+                      for ids in torch.randperm(len(X),generator=rng).split(256):
+                          a=actor.action_net(actor.mlp_extractor.forward_actor(X[ids]))
+                          loss=torch.nn.functional.smooth_l1_loss(a,Y[ids])
+                          opt.zero_grad();loss.backward();opt.step()
+                      if ep in (3,7,11,15,19):
+                          val,_=evaluate(xml,frozen_unified(net),VAL)
+                          print("WALK_UNIFIED_BOOTSTRAP",ep+1,n,len(X),float(loss.item()),json.dumps(val),flush=True)
+                          if rank(val)>key:key=rank(val);net.save(out/"policy.zip")
+                  net=PPO.load(out/"policy.zip",env=env,device="cpu")
+                  review=Review(xml,out,key)
+                  net.learn(196608,callback=review,reset_num_timesteps=True)
+                  review.check()
+                  ticks=net.num_timesteps
+              finally:env.close()
+              after,rows=evaluate(xml,frozen_unified(PPO.load(out/"policy.zip",device="cpu")),TEST)
+              report=dict(baseline=before,after=after,passed=after["qualified"]>=75 and min(after["qualified_by_side"])>=35,
+                          one_actor=True,external_assistance=False,observation_size=149+EXTRA,demonstrations=n,training_steps=ticks)
+              print("WALK_UNIFIED_FINAL",json.dumps(report),flush=True)
+              (out/"report.json").write_text(json.dumps(dict(summary=report,holdout=rows),indent=2))
+          PY
+          printf '%s' 'H4sIAAAAAAACA+19W29dudHlXwn0rHZYvLOBwfyQoGGo5eNIE9syjuSeZIL896niWlU8cl7mA76XABMgtlslcnOTdVl1Ye1/3r2+/Lg+Xu5+vXt6e/v++uuf//z15fHh+4fH1w+PX398uHz68efXy8P18enD96fv//P1x+//6/L49u3H198v1/8x7u7vHr88f9fBaXxMWf/z9ekht64/ePzULutzktZrfVy/tyFljCrj8rAeP7dx+f3ykC+P8jn39TjKKpfe0+9ryWN+/Jzm565zfb9cn18+fXy9+1U+SNr/a6P0VUfq+qS3h+ubEdOH3jaxlJWS6DPu775eHr59fP1+uXz6+BUTlFxmLzXV0UdKud7fXS+fL9fLt8fLx9fLX79evr3p7/1TH/rlj+fXj1+ud7/+5e7L58vXH1ddyhX/+O3+7u3l+vpitOvLy5tS3p5erg9/N8rr08uPL58u1xj89OPr5frj1Yb7P/XXvl0e/2ZkDry/e7o8fNozPz3/9enjl3fP/fL2/Pvzw6Huia+xqqC+Pj1/41D8TId+tgU6DQOddnWa/e2PxPt8eXu5vAaJzwPp6qQf3/VoHq5fOfK855frw6fnH+9/B1Pc7MX5nc8v18uZhj/XWf739fn17fYXMEf8wpW/8K/7u0/PV+XH55dv/3Z4f0kf1ly13qcPImkU/Tut0spv90ZZadpPJLUkRpktDVKK4CeS95hZayalpWw/6TXbrGl0aaT0NO0nLcv+jSExpq89S65zbUqVGRS5/0V/lLrsXxmzdH/Q2pRSCpaibOuLG3WTesIq15lPf3uT2uh7MWtNf9la5ibpwvf61kjij6p8lvRN0i3zUb20TcqrtU3SpZI0pGNUzfu1+hB/4ZkqFw9Sy8sXPydG5Yn3Kvo3SStj8SWVhv0aQapOkv1e0rK/8iq+UfucU1q9xoRYfJl1bFJt7d9IDUtNORbfMWFdA/+QnHw7xsKP2ioYlnPs/Wh4s15kcc968MbEj0ZeTnNWUwbaP5kyuWnSahwMXnv6Ukpu/ria9nlKqnxcSXHWBU8xlsehZ4llmm4ELYOmMwSPtOZzDuxK9TeoC2+n71k5LOSoFfz2ajxBKf4Gg5wwfLyM4HDldWxmqxgvyqNOG5ipDjKgDAlmEOc7nkFLhxn2OZeR8Stn0Oyb3XKfnFh50k+gblJXQcJ65vAl1gmxHJSrrjQngd3G4IQjxZG2Ten6EhwUO9Xbnq8tnnUbM3YKqkZlkSKcQhtNMH0dziE9FjgrRomzYxzYhFLrMnnMucR0le+LJ+l+xSIGtFtPe1opXeIgsRM5bVHKI9SRWlRsxOhboFuM6fjdgV+o6/DugiKcAs2Rs6+65D1k5TGxh8VXLX1sZS1Qs0MVOyhzDtkKPuOITcWQ0tceI73hb+VQUsrebSl574Xkxr2eeStiyQO2oehmgTLszOwnFZPW4QxkSwGlLFAqX1S1Jaafay+xib/OWPt49L+3opZWXHjV5uyfZBltz7Zy/e0GdPwFamsfh53lfue6R4OS2/3N+Tcots3yZax7nHIHqfuo2vdClYQ9bLI3BKNaIwmsVmJQ2r9s85Gy9TVIc4C0ePZbsjdJCufb+2hLH2fCzLfabFjb8rfKiRTy0lidpDxESBp4K/FRufRKUqYZ8gXKWljghB1vbeUgzc4dhEFXNvIJlSG5drCnWpsg1fcUiQVK41klPGrOWMXcv20krH2J74We+7x/J8e+7VJWeU9pM0iDLyzUMy0e1RpJGW/Vt6YASfjCMMmtb9nmKvisglF1+muJyLjdJoU/sfaS8/sVBqOppPXb0++5rFhGcnaCVlAJiyPhswYGtbPA5owGxu2jnDfOPBICsprjUYOn1XunMpnnSEApm6JbEpRW8KhGICnpHAlYugm01wgWlE7urJu1RXmyBMcUPKruLREz0vG+FYdP+2PLifVNkNqWc9Vo54h7J2lPrOasHkbjAifwXff940H19vM+qIInqUJXq0p2YSzNSbSOzQ+q9Mbt28pLQXCoBNV0jXu+T2q02L6SKVa9EyCXI/hCiYPNUqvrC1zklgXZHiFvWLHxbINCCNHOlYwOzVNDcHIhg0Etm34NwYbB0UGQ7JpS7OpoWMMCh6mxOOI7SKrAsquF4CSyGCF1Vn4nKbUKcYNwqGz4AlUNdw7qmM/fyWQUlK3sDOH4InSUkwB+xpnPdfch1SCRw+JRMV/LpAAxlRLaQFF35gbuQTXnI/KuKDYTqq1R8/jvvjJQRm+OVx075UAghOy5FQDArvwS+Jr4pyQC7R5+iiq6+zhIIO2Wb6AfxIAAb0JVbVmhoyIE4XrI9cbVw7CMX5qtBZ4nPlYBkp+Xcl6B0FUBSrgWk0uZxHIKEsMl4RsXk+NtKWe8Aj2LwjdR1RtgmAsoPdPpOKs0ZoY1JtCWA+imQ2T8ioKB4xphZXlufk9nIydheutrH7LC4fbT4tuAutDNCvSaBxF3ou+2jgtJxC2QSKmx9jF4/g1AVmYg5dGwZvVFSQrUO+DbKAleuL5wHEvNhPAwm6rpV5AWDwpqxsII4f9iQnVoQOr1uPWTRw/pV5gXHgB9HX1jBAXUAw1PUMiDMNF6pMGLZCoFMiAdLN3IUzNDP6m6W+9dRN1woXGsTsqdy5gVdi6HD6DyxVF7CxVd+xsL+WhWwFlVIr52stpcFSh9+iD9SeaTCNPVjXESj3+OSpzuSzcLxVHbbCqiiEUw7KAeojDE0eOluBXA/brOcP8qfbuZ4WC0MUKYhQ7cBGOoUotzHDxiujCqJvyFB7l6AFqawnNKz85oQs9rhQ4b5E+hjKm/Flw4M93hRu+1RbhiMCahBwlarf3wPF6tmuhBPIN5hb+cOHWfP6+/ZrrTbVW5cUVB6wxppJAHEAzgbUKVo/c6NQp1lNqh4OzO8I0HaxQgxbjOhSTfbDnuMrerquLjnsaUfFmVEa6xx2F3BlnKyk4LVTrSYOBnuku/QkVw3wuFo/ejnbuTPPZ2VGkKxU312I/6oJ1w0VbX+IR/AXDWtusT8QnVcoE3ywDMmnPDc6nYT8Y1NgVsKa2Gj1fGdpPD9VWYHygLvsEc8DxbP4AOOF0HbYQrHUE+DNqOspEmSGHXFQbWdyRFsE5qcE/nSL6KIAmw3uwbncmN95KhYxcVRRuBlEfG+ia89pbCO1VrN0FK8KNzbIVMAM4JZ8jcgX48HixiwmNXsQrALgtvBcUoga4Tn1MxmaoxJwA8n9XlGVCqTy4hc3VnVJ18p7Ho5geiK4WjoPzqSgHbSuMy5s+DiG3nwpjebqDe4JM4KJaHMLeOaWC+ejBg8zEVY3oL0nASKOEykIkWtqF2BvP055NbugGvHh9DN8mO/N0RFUqVhaTIC50cRKVgGLmRS8D8qlSdUjAGp6uuR7xOLuMd01UaLts2zIaNVShRnYIIv2KULaGqsIdT6FiqjcOYtfpPa8vbORMzbDEb3lS2UKtD668Dg2QxPsFkEcrRne5cwabU8z6JB5fBV/qcwzwC0SsQPUVfx7ug2igd+4OdA3PDF52ILeiLlYgO+N6pNdikfjxsHIGSEF8bZ4U5k+nqxCg5nmVHZIMCNo4aSpWEHYW02Y/LSUaBYpE+w5NRtxKj4EUrKAyPc1D6EHVVTpHQQotMDM2iGrS4bqh5kkRpiShEbY3cCpmo4WjVtuSWw2s5g3x5C+db6omsjU6RxfaVFpJZMZGScIpqyfytmhROuBCPlFA3rUrmqL2ByrFnlEst3sp/7NwysUVqTX11rVPjwQyZQ7t+e5ei3OzLyPh0J6NVh9zKin2CpsvfNDVuLg8Z4EjHwdi2GmIsi1OOTFIfK9TCtrGqhTF3078B5JRRAa2nGg6ME8/3WJoG40bD43SVHKZysk363FFpI9WWMmnEayqtDcPUowbK0DMHsF2lALgoXGOeSI8PK7ek256gZEcuFqrfz/OsiaoXZsB0y5HK0Z8ApeTujoOF1/YbWEZlP049Vs7YKxZnGai9pJwWEwQKYTppCzRVMK7huoVFf9lSD1SpppmoWF0hQCcVHsBSqfQ4zN/BlCvBRRZxv9J83QZaobulWqsHDVOunhyx+oYpZsam6OttEJ6ciQb8UyQpNzpONSixDrgPhQhQvQ+AWt3IrbzU8XVjpCoTe9z6FvCs7iBPexbw5KpzO7Gqj4h70+QZq0u1lXFRw+XPSmDJVRBtKcZ+/lZkEdkar6gy5Co6c51q2belUMHtfmIDWNGMsgm4gndO1xY8ckUtO6KiqiVzUCvk/ZG2ctIHMQtqaZdKsdhelnrzTGkELLUN3KNyScf48ET0ffbi1c+MkNh0FkbMXf879EwSsmndQETlbrolUSOVnaeAHUqA08kDW8zinsChhUwhhCsynaUEkf606jy6yCsSFGLRYBAzXsb0fA4iFjMELn5W5Oc2xRPY6hti+tx6aNlFHbRqh1dW9BBjZOY7Zsyq6iliZDN1bjflvFpCyDcn+eFOxBVUvwSxLThQinkmtFcPGF7hbunxQmL1fAO8F6gvs5qg5RYmMCeEUdR4J6rSmiOsLlxNQdpW9y05mks4fCtIgFbXY6GwKlSgem7Q4YrIXBOpHuA4JtEVJ7ug9EprUOHBG4R2+S/wXfVxcItN4ztt8mkJ6XGFj91leXBbaufDqqu9AZWswgiOUZfBpVwoerXSmOXFEoTkulUfhl+ybFf+7V1VDu0mTY3Cwy1UutwZ0gGGVDCwzXFVFyryYpmqM8v26opK8IE/VDFz5wP0oEa9zVZtWWw7QpxXjUi4xYLI4zu+poI0HalO7LTBuglY5ztOU6miCJyje+nmMC1qd7hoqh/ddJUxOGp4/jqHFW2u+AuO0MJDpOWFOIS+BTSsorQw2g2RKIuaQET1FFx1McqwOuWz0MNX/cPN0h9h1FqOLBYtRlkQa91Ix/QFyXqVW4iY2oJ1dCE1UGJKX3HuOq4Fj7QjOKK8kw7iJs+rS7J/q8KNAa5G4E49nOSQJBxoYVWB7go0hUWqXXAbCjemWk/gnLQiH1aag6AKNaKQK9KNdRTnYY5UWO3aubMWSR0HxN519+Mt1R3AenSJEOzeIpc6adinscomjqP0xoDqnVbmsYlzBM/3jEDpTDR6SgwL1AjVdFr8VlPM5hvUJlhRHUdqE2WSf5tWMra9TRRTsE6DxIroVhstfOXBKqmZaRXM72yhv5FlmJnxf4U9gfMnTYbqNKEyWuPGnlBJV4emqLkAsRObVnBL1X+ElaqIaE/KiY5v1WlDCC8SAKBuRQ7iRPBPx8EIqNXyjK9Iwr4sFf79jyLV81NitQ8QIEXNW4BmmTGSMUXFcIj4GzcGsXJaFQUQpfke6EhXRg2MJgzP/rLrL4jKxoRxVWORfFqaUnWgEMSVmt0yqq2jbtkx6f2c6aepL1Jp/z2Mv/KMkas2Rw5yE+XEEyshRyZUVcclZi2FWDUjdXYzJ3WAxcOZgC8xZyNK99BciiiW5ETkOeaAf9umc4DMSSyydhlQjoCZkjpV3QaleYSDqyQ3GWkHKxQfOsMpXOfTMqpfis4swRl8c5Ed6CpW3uMs1egTpLR9WT0G993tZehFyQ6+qBYMuSHrqh7ay6zd4NttwSpV3uD+EHPoDyLmNIc41AcLWAmw4xE3Sl6rOD1UpLqBJzU9WlwcIGRqWGRAGVtzgzWJzj1lafU7RDFUNyj3g89d3bEjaFysnmLweBdNEMCihGaOcAaZfFgocNCjcbzBJMCyDd2+fNjnRr0VgVd1q90NaE4qjSGw7qPG4oSJ4aTpUbi2jmRuzG45Ffc6O0mpAEHwZbtDkl4mPKzprmNvRN2KmWV7B0Uc501yUEWlXjnu9HD/VkXPFlEU2Dhgo7xVhGYNUrqDNXw+6U5q7pbRl64oRtE/WXhoHhtJqHoqyif/33H8rziOVoBjpDFRQNJzPq43jIa6VXvCvjzDlTwtqk/f2zSakHEVdwOrqWnYPDPWZBrbTAO8jLq5farexiosXgb4s8OFCrGYclavCpuucgdSTz4bwzhz7XinvhphowWYgZcUWuwxdRYnVdgY3avN6xZaHSRRcStP2LJnWsTKqj2BoroV797vrfKXVa93D+o7pqOkMpkw0pflxpqV2buXqLBEh+3dG73v2GAv2V2yRX9c0dmOQ6qr0vw46uL5InKqzoEfxyhEw3p2m2tn9qBLY/W5/rV9CldXiktoM1HEI5HqUvVAhcVArPp7LgMyk1tTuF6KBYZ7k7XQRCdAJFnzlH11rlC3Yb9grmGNzCYQbFRo8txzZIwcsKscAYj0utpP9qKzwiMzkLuNAsep9wi/wioZf/JG1LktsE/FtWFpDKRM5hBFvbf22+3Fi/8H39D9UqT/m3kgAdwH5Q2XGbpIFOXUBSM3VIkZTysnRnVXYwK1TxSUjZwjldSZAdY93mVjqlQjBs4SFNXpm0FVUwWeX6VQHsFQs5yIig/biG1LpA9TLYWNaQksqkzitVLK2MTasvWWOeY+rDDIisyOJWlaDGIAuMuWryk9wE9hdUOzkoB7bJtjJoYTekWx7milBXqj76Qqa+dkRlQ0mnraZ27IfCu8VpcDO6FvNMj5qsNiJXb1gBGYXRelljoYeNKZnFZ0vIMBKVIhatcmPf4dhS8lcg2m5sC/c9fYqU90EqXLMdTKyFGUU4bFcM1iZsMSkGR7hQlEIXQQ1bNwtlexJvRicERCt3RqJFM/kAgFA8tpvhJWclklDs2l4sbpcedGpOf2DRxk+oUR6RwhwrQSX0DgE1ldxanSq44CPfCcTjKqO2ibLK2oI/IpqhqonRYLX1j+A3d6Td80VLefItLKex5WKTZYQ9NCmF3lJaSRFB+tCObRhM+GnKMytYRzyp1JTEeeOr+xAG/XjpWbajpVtebQg4ZKymya02nuBPXtWuSb0kbFfcPzDXtYK6ECVl4e492mzcoKw50tjbS68XFWTRVzMjmg8oFw1EghDJ75sCKHjbtSjTguOU9xUgFOCq5WaeIhFICyovY4XCBniozaBQNROeSZFiJD+NQzT+N4f1intC18xfSHqwihjyu4c6BMHT5Q8fiupA2lysrhjpWSGN9F5WRZkQZUGpklUaDXSKHkMlIsOq5gXHWp1bX482RhndMD0YaMPGJ4j0jz+A/y/uLaIWNIXodYPUkUkeqZ3Xtf7mFJj/gSMYI0TwS0qM/tBe6Q7ItBiCRG4LSSA3Ju5PSR57mkgOPS1yAvjJvqFt58U4eghtgFsYKR8y50ATG0VBGofHVFPE1yKk/UDCLcYmXEdLp65LIbTlQdMKEakKgoLq1xtSX7tOMQOWtNMTAe2QsHUrnrYnMUGS1/ZNAiIVFjewazKKfIujLKm6tkDwdFILHWSmKmP6rYrpzU+yKRFkLdnTiSBt7Mtfm0J/GdmC9tBPhLQXIQIUG5MWqnFiLf5L/xxEY3zTIRQfMcLIWilyjvVpWNxQzXW6rf/R0Zz7WsmLgjPCLKStDpBWxWvxnEVBmN6yfFFPgQO604G2xVelTdVybhFSRk13hR2pEHzl03nGelULafMwax81bdnKecoHDHLa0yIut+e2PIwJIKfwb8kRSZPoIsu5wAd6YF7lwtES517GG7MRHCYjo1WljXSBG0LJ7pyNxz1WrixE4OULUBUVft5vsjOsJz54AwNQoj1OHycZm5bNfL6qp7uoCxBEUj/oolku6KZ+GbJHEsrwajczcZS1X94AMXX236HdKizF6c6IkwRUaCkG7y2wGWvOFO0/NVCCxBTBDl0bqfWqQTLCQN3zFNLKzZ/WJ/kwbEZFea4RGM4gyi3AYA25ieGYqcfFarXYU3XenWSHCW2naInVXTLqQrwtcxF56BZSZh1T/gFuiGMcSneycepJ5xWrxqOlgtq0wUzLMQ3UizOFIaEUdvGYB4p6WhzEZYNtwDz8xcWaXBsV2I5ywKa+0SyAOBL1W5VB3lWKyVGAaiZakzjL2KOBaS+AJjhbdj9cW4PNGmp+BapKsRhFDZKh4yVK1ye0mf9nAygsCCnL7iNHXXwHvWhQHSq9Cjh7PIUFClDVYFGCgyO573lJZaeHf9I0DPe+Sq2zxAVzNNmSNUGdmjZoOVv2rqWU1cJXmIpNMPoK/iBcgymlsx3LlMHp/LLAjalgj3UFmRrbJHr8KjAcndFFPfXDoNvjpzrDQ3dsAwImGzZ5xxJM/KVIROdYuXPy2J+/HYT7vCjLiK7hPOzrgXQqocyqUYLoeMLrxJtyog0rjDinUoyAoD+DwVIuS4GmGkOT7w0LJ7u2ozKvOJnuxWNQ+a6hJ6R1ayyeCVC6hr+dU85qqgD8JuYSwWVzA8pN4ua8mzUKuu6kHXCuyuWtxdHL/amzbms4d5YkWN0UFpHe5AY2RG8UMk6wSuQvcMCYusWNJcIbnUBTfXQndxg+0coZFq5HO9LrHm1gHaXKdyGfe1ao5IV/8JS+6rRV6uVMOXH7QerpdUEYY1pKOo0uQJ7fDPJPHuhKoqejkt6gXEfDwo0bk8qH5ckcwD1Om4b81vsQpFOfMSut1kdw1UBaJSdiUrI+s+TrceNimRBZT7u7sAlexb/CbSsjhWEPEi5SYDn2NaFrWY28WKuuG5ZfEquyK8e7BK6PRKYKYamEUEqpLCqaL6M6eMvlBN4TkJgIASvYgv7ryKEEOqZg9ik+PpTI7k7rGBBRJPMBNWd8NnjlCvLDtRrO5bEPGJ4Xs3qnNyiTuBk/hKdRbdPRn9pKSB0asFLWhJz3LSZJmRT5t6RC9U83VWOzLuqPPGglh14CBHcYycIi5UMqzG4qLeImzVKW2migrLb84GeNa8e6Qzn3uek/WC3bp/EOTETVkviVJUjBMZ+uyIbxAv9MWSlpFWXA4fDNqORi3Z9+X8n/vXMIjCvLfu/Tbf5Wbty438QOKqnDuvg2asIrJpGZ7YZC9dQ5GNarEoYOiDmqIieqSuYfhB6iMwQbXDryo1/bgPg17DTiVmu27otOk6YoeqskK9OE+WdNjFxZ3W6ucm6CAMNy9tj9MXmBEHbu+r+XSm2Hdi3LUDU2ZQJC4j7Nvd0HSDJf81ivLohSB6abWjEUh1Z3LiBn469R6GDyOghltuobOKx9NWEl7EG6FbeHEn2s5Ii5BTDwPmF6hGhJVGjZoD3jxSnOSqjiUKdtmQJQcj6hHcx+qT1UwRcM9J3McUL8XtTmKGaTWWSKpL4I/TCbjOyuoxM3PViSWqkGkrFm6NIexB5c94uPJY1IcscVpxdSehPHVHqkfOWCgVDpwMOjxWG1Hph8WmKrLxpNJi2UlcYpax3E7jxPSREXz3/I86W9TNOr2f/vS4hq4V62E7E/gJZLbKq4GZNccguh3zGrIuAeEtg+voJjMWFFFH809xXJmGNmWPOtnFb1ZqT7baUb3o/DGy11wzTnpzfUY69a4y5iCOKl5oZl4sWZLlRxZ1861tjnBn9SuVLaSqzuZ1dKy/02WHEe2e+590nxSohW320mszALyvGIUpleWTa9cf7VxeVNdWd8Em+4nU48nUJS5b9MmiQ4nOSaXit2TEa9AUALhTNADDWtwosTqviG3tGhkV9wgNzBze4A5WKyqOaG6UI2BORZIBPdRLJfxP2/Myb6icqiOyFa4I6e+eOCnBxSp5381T2YtMVyJHKJfDC+xyMmQenkHDiHLTA2GRs5d0BMf1ONqpLXOEvgYDy6GivfZA9dmuc1jnQp1KqiOGgZLSc19seNQzp47n5VOoXaKIeZ+64pLWfvu5odt2MDzP0ZgBVW3FElNTarRVzBpntWNwTFQzUW21xWCZ5adIY0WlCR5Twn7ZUqaX0nRGOVSG2dlKNQhrNwalSE+JCW2rPQtDNllD5r5m4618dSkLfcBKH9AaUrlAUlp1S7hO8yspco0ttUqncyXspGVXceByql5zL8lDyku89Vfqnsl3jb2YGrNgYvbyCS+CqjRYZvlI8yDEYszOWtV4dQqdOQv54G5Fcvd8DmqN1SYuODfxwpUaFy9gVdXiRpm0vwBaeljrJ/fpo6pKeBG8ejGW+jDiphi3k/yiui7HSY0VTd0X36b7TIJboVZfQlJEUEYGOOnJ6xQYfLLI4kLSq3u9Me1THxXaIC5DsHWEsl1BfU/yWixhxl83cF/WzNM7Zln9Qn5/FaLdlAZ7XGTsN85WIxo+KMW9rULNE9FTcYO/zcGORITPmz0WLajLOO1QGNFRBtiXOfO5t5b9lBsuRlruK/IKXuAVoLGexkrDM4AVr1bmSTQzbuKAchxkm8vZLWzkuWeosIbr37pRHxG1CmZ1OAwvMCOemiKQ1pGX0sexeaHF7qj6c8OU3ofN+gc2D9w3oF6/K1aTj+qCOq/qLKyIzYvmtxuQ9V39wlRxyAsvQNVYXGCKzG3GDUXlSS5DjUSU2vP2MpVE9ihXxa28EhVCRFZmPtH/wC/OKSu6Lff2DKy7U/DgEKCxp9ViB0oFJ1G7IkhjUw9PRvZ12egDk/wGriy3mx5ZNgmhahfxfHPzxgSLiiNnTyoPwlzrnllJ68lTN8zauWbXXWb0tbO6RqWQo4onoFQyWV3jBYrZsiAuR8I8IJWi0mhuG7nOMu2MmpUR0A+moi1/mudO/RqhGlY9l59alQKuZC+TwpXWrF7ZCbJ4fqfv0sRsBWY/J4obrvYrJKkBc6oHwVJGeUc9c86oToRk5eOxNI9KdTQFyClH5qTX7AlFXAy9KRSeJTms8pvtKcB887zJxN1fJfm47nfHJrqH7Z4QvpblUV8W/6sAR3ilTrrZQVQejFKg4WCUKQUVknBZcojf9HqTULZ218vLugZdqBXJqjkdbnTGxcaMwpg+iVULi3zUuS/nYi8AFAuIy2nQphvMuMnojKTEpUW7XIU0FiOiCluijiwPhtlnBEu8lrl2lgRlhnNaj3uqnsxW1cPAfmpeiTMYObOQOiIlJe5WrcKYv7l8KAabPm5BxNWJ4dx25EQpGV5u77zlNspk0aikzHBM82gMqz9VLbDqMROojeGxdkNHyAoqLgXNrrORNjLzUkyADesFRjXZvRqtQBHN5KpBhFLfRlukuaJkGxtFd7wpkvyavmRex1CPgDeUU/Oi0sywRmPJ+bCIg2vlyRhVgkc4prc4UVpnOnRBR43hyjd7fq2wxmE4L9jyGepnwaIeZHEaSXPwYQZiuVuwNcPrD9STbCsQHatEWd2nlu7csR3cWjKCIRQv6OXWZlaAqEyuMIi8ZUe4aletOKWXCOCsmxkjvynG+0tjMpQ4HNEJQ2lWKkm5Qdrnl3L5hTEAYZRVdyPK5cRrT72aS72SiH3lJlE93nnhOlIBXv3VZmPEPGp2LH3UfrpW3UIzKHtS/zFUrv99bqzyzU6tWjl6THi93ZJ0xdvrROR+ZS9k6+z+HCqXrr156miBuY7/H/4Guz5Ygt618fLCjwIN304oixdjLcMtqO6P0MniJR5UhyqjRpBH9SS934EqwxGlYeLBqkqrZxcJfmrUTW8X+21lzhT4fmrIGJnTV2dd8wrfO/Guett9MTet9VNPhPBB80tVSjwBS9asd1WlHCk3J8bEmjCFOtjbCmVyWE7OmMHa2QYtQy2rVoVyUHk7tQ40dp13L0a7vWvGOgjys+XhI1xLD3ZI9kTtDLtjkIN5Pqrh0U7tyeCDcLC6lgj5NxosA6iTijhesU7G3RMFOcLK1eP8mc/Vd4kX9DSLGl3eMFaMGPk5llaoT8dbg9b8IKpLWBbmN7eUY8YpaGKxHPsv6Own1eZhBZmIs5UV9bZ238rTMiS2dK7Dep6wyWCyKkrFPGPTKwN6vZz2LAT96ooz5tD8Possv1TDhl4KMavfIoqwNINzkqKzS5lULdEprte491On5xDZeFD8gkfzrPjYV3hSzqe5gpfitow2zXHpYvqdXRRDpxWXj9ZwnDbRx4N9lSBlcVsNN30lMrniHjmy7JN3eS09Wj3oV7zrsrszHisZ7HXqBny4nzPQeCZFLEQ8Cr3QgH+FYfR4BloCW+Ntn42Q3e7mDfRrG07xDWf36OhcaK0hOKh4L8SDS9i8zu7zLW/u5bhkRRyHLcxWdhSRPBY12aPcqsSd5qHuSeGxEMLZJzqR9FjYWhVLqQeobxAb0Z91/AJA2B5tlKY3yaicsqSZ/JbHYEaisPV8aV4ekDygJFRFhR1jNyYHtpuLEZ1aoqZjIqwx/QXsdkJc8vfiJna4bNZ7m/IAjLo78AFhxF08Lm0sBumty1j32vTsJSuA7r1klz7nOFW5EG3DUT6OHr5V0kMJz34aOFH1qlUerItiaYf1joc6n67P8zi9VumX68bBBo64/ZdYuq6v6+rZau/t+xSPL9/eHh7fdsj0fu/v/lPe/Zn+A/8860//QX8qVLnukqmLNzG65/9Pk7V+z7743jc1LiF09nskXLQm6hHv22i4O4pNo51edEXYMZWlTutcXbBGpGghKYx8RObG/Ei2U4WZsITMaWYsaC6avToxIgxql2A8hMkdUaQTNZ+J95Z5hVN1zOkRmJP3JCYaHlHIXdAbzDr4FdbM1lMqyo6lje51lC8UNvQpDcomr9O6nX0H7ZYFizzGqUzFtbmobVanXE5l8sQ4hpT1vAIesvO8OaKgjdOUHjWAtgG8Lj/jXGtBB1ovTaxy6nkrm3+yeKuWdZp2OAlKwxoaHdiELtx5eggg6uXt6kjGNvPmkx1m0HBJWMEz3a12GjiURFpii4ZTgpT5OGrXKXHNowrC9EL8YmXGpwAYzdYtKwe8ONb5lADMqAhh7E0HxYLOhhF+VWB/2nlXNN9NTKIPayQaRVS4GG+fEQDAldixTHZIHgNo5+wQ3DWJhOae5zMEGWnEZO/i/SLehdLhYbE7w4lTC79Cwc9gzDZve3OgETBd35nTaXQNfpbmNTUlKkESusln765g5egRwSZ/ebj99HqzVA3YkimBqFpNCNclL1RY3e2sfZnjHi3udIWCPvhRTYdPJIghUtktQaPdIroHV2uyZKSo6jOdt1DcZoIvFlKKZ6Fyz/ohYkKVg/muS6NdB1hGEvHv0+Cktjza9ooFt8P8onFo2uXxYgFxh9omLFhg248y4y+x9sKm7fuNxa5NOwmKEF1ixcLTnqqy1A3XvkflEuFEs9jlHa2X03AA91gSrjDITuvI6fiCF+v7ne3YwgIUfD+l7LCUWIHDaaiFNv8mOXuV6gCdBjPNb5clzKn8HUsZ+PpLEexJTdE2wxpENtLypr3zdjpD/Wu/XrU0bBi/Py5fXh6f3/5BXz3bp5o2W6+8V6BaJyK2k833pZS9gqZGYkWhDLsnS8bm11OwnhOqf6y7/sISmiulbAXivBiHpesh8pWVSxd7V+bNp6VHS1W7dLSj4nianngUCAzc5NrVMfvMRnfVInYTddOsHMFo1lkvrpAhBTSsdb3RVI6jNFxw167udIFEr09kgndQPO/k+p5TTuUm7LZdJQPbhYXVU4dvMvHexuKn5SIEQ602eHysM2464GgcJ8GtNfO7Tbv0UqzI5HTuYe2fVJxBnjc1gN7jfiebN+3mwxXF2zhXzDnrzX1KfFmhQftkfgoDFi3fhyhsYYxSDPs0AZLTa4KXrb2WNyJwB2vsTLvt2amjk+ytlSuFbkSjDP/W09h31k2uvHWAASohwlkNw9x7M6HlXaMBEa+phTvNLoY5FcpVjSvwk1F7q5/ec3rTR2s2An8OjdyV0iL/xnIei09BhNbyEPakzkg7zCAfCCHQ5DQ6gu8l6ul4hnBkby3duIzlzdN1x2FQxvbvbIWZCtY2Agl2Pqw6Rew6yk5pdnBzse/M8Vl9G0olwWyUupbnHPG5h4yOSHag7spmNP1VaUzQoN0zEpbLRLhxZ2WMRbq3gRg7EWr6hZTa3EtvCDZafwiM8evEMyEpb819YIRKWGtvW1J3gZDs6JTfJPBv1DEaPq1lZcD14p8fg0Dpnh5ezPf+dRkj1enmVfyLaqNSttuJhSUG5HAdzcZFjYN0fmUsU9TK6SC2cEfYvusFThzeYcJubSNFlrr3UDtQJDMpZTuJkylSTmctdjzKu7+p2FHMU3zq38vYH50zrZCiJ3n3D401qvSSz7Sjeeu30Qb09jzVqawpFlR5izU1CTvWWZ4ju2XM5ssIYHuXP4F4t3QscfPPJ459mEpUpgiliC+mqCXHzlkP8riCPWhSF6TRoqRhGp8uz399Mm/9l7CsAK6T//AO8ryG7hXL1j2CsSVvVCnLo3uNnzpI3iR+xxlOK+eUELhP+2olwDP+QpAroaWC/TqmtnoJfriQX3lIOUjDSd7aiLdv7KsvXId/FQV2CN+OkvvwR/lJK4+VZf+kSfF+9qR05yT/5GP272zkqETilWn7tBL/0Tq/SSfcMesswm/R0eH1EB6/LidJeJr+HQ4i9LTw88RPPPLTNImfOnJdKPTvRDp/f9Xbvy1Oir9Rr5j4EaqEroq6HmVpuPYMFuDbiB7c+fj9+vL3f9iff1y+PXyzj+n+k5/V/fjf+j3c6/PL1eb+cvmsPKq26O4KdlX2vPv95e3p7td6f/ft5ZuuQLfs7vHp4dtfL693v7Z/3d9dXt+evz68XW4mqDGBzfXTBOlmfNXx1x9fMPbh26evD9e/vdo3WZ8uly94ffsU7svl4+8Prxf+8+35u33D9evD3ylWFnV5eHv+Q0kvHy8Pj08ffa6P31P7+NU+5WuhFQx5uT7/H9vfL/iCr7rsIPxxub49P54f29peH1++2yeM//b87aLv+Pz4p72m+z99e/nT5xc9hz99vTy8/rhe8Jnff/3r/wIKfKGD93gAAA==' | base64 -d | gzip -d > feedback_train/whole_body_ref.json
+          echo 'd152e0fae80af053e9df770f93751e52279b92959d3b1ba06181aec8806e53b3  feedback_train/whole_body_ref.json' | sha256sum -c -
+          cat > feedback_train/walk_full_body.py <<'PY'
+          from walk_unified_phase import *
+          import hashlib
+          import mujoco as mj
+          from scipy.optimize import least_squares
+          
+          PAIR={
+           "pelvis_lr":("ThighL","ThighR"),"torso":("Pelvis","Chest"),"shoulders_lr":("UpperArmL","UpperArmR"),
+           "neck":("Chest","Head"),"thigh_l":("ThighL","ShinL"),"thigh_r":("ThighR","ShinR"),
+           "shin_l":("ShinL","FootL"),"shin_r":("ShinR","FootR"),"upperarm_l":("UpperArmL","ForearmL"),
+           "upperarm_r":("UpperArmR","ForearmR"),"forearm_l":("ForearmL","HandL"),"forearm_r":("ForearmR","HandR")}
+          ORDER=tuple(PAIR)+("foot_l","foot_r")
+          SPEED=.40
+          PERIOD=1.38
+          WEIGHT=np.array([.45,1.,.55,.40,1.3,1.3,1.4,1.4,.65,.65,.48,.48,.6,.6])
+          REF_PATH=Path("feedback_train/whole_body_ref.json")
+          REF=json.loads(REF_PATH.read_text())
+          assert REF["clip"]=="07_02" and len(REF["directions"])==14
+          CURVE=np.stack([REF["directions"][k] for k in ORDER],axis=1)
+          assert CURVE.shape==(65,14,3)
+          CONTACT=np.asarray(REF["contact"],dtype=float)
+          HEIGHT=np.asarray(REF["root_height"],dtype=float)
+          
+          def at(a,phase):
+              t=(phase%1.)*(len(a)-1);i=int(t)
+              return a[i]*(1.-(t-i))+a[i+1]*(t-i)
+          
+          def norm(x):
+              return x/np.maximum(1e-7,np.linalg.norm(x,axis=-1,keepdims=True))
+          
+          class Geometry:
+              def __init__(self,e):
+                  m=e.model
+                  self.a,self.b=([m.body(PAIR[k][n]).id for k in PAIR] for n in (0,1))
+                  self.feet=np.array([m.body(x).id for x in ("FootL","FootR")])
+                  mats=e.state.xmat[self.feet].reshape(2,3,3)
+                  self.axis=np.argmax(abs(mats[:,2,:]),axis=1)
+                  self.sign=-np.sign(mats[np.arange(2),2,self.axis])
+                  self.neutral=self.vectors(e.state)
+              def vectors(self,d):
+                  vec=d.xpos[self.b]-d.xpos[self.a]
+                  mats=d.xmat[self.feet].reshape(2,3,3)
+                  foot=mats[np.arange(2),:,self.axis]*self.sign[:,None]
+                  return norm(np.concatenate((vec,foot),axis=0))
+              def goal(self,phase):
+                  clip=at(CURVE,phase)
+                  influence=np.array([.65,.70,.65,.65,.60,.60,.65,.65,.75,.75,.70,.70,.56,.56])
+                  return norm(self.neutral*(1-influence[:,None])+clip*influence[:,None])
+          
+          def make_reference_poses(xml):
+              e=UnifiedCourse(xml)
+              e.reset(seed=341001,options={"side":0})
+              geo=Geometry(e)
+              d=mj.MjData(e.model); d.qpos[:]=e.state.qpos
+              qi=e.qidx
+              joints=e.hinges
+              np.testing.assert_array_equal(e.model.jnt_qposadr[joints],qi)
+              lows,highs=e.model.jnt_range[joints].T
+              start=np.clip(d.qpos[qi].copy(),lows+1e-5,highs-1e-5)
+              poses=[]; errors=[]
+              for frac in np.linspace(0,1,33,endpoint=False):
+                  target=geo.goal(frac)
+                  def res(q):
+                      d.qpos[qi]=q
+                      mj.mj_forward(e.model,d)
+                      return np.concatenate((((geo.vectors(d)-target)*WEIGHT[:,None]).ravel(),.07*(q-start)))
+                  q=least_squares(res,start,bounds=(lows+1e-6,highs-1e-6),max_nfev=29).x
+                  err=float(np.sqrt(np.mean(res(q)[:42]**2)))
+                  poses.append(q)
+                  errors.append(err)
+              assert np.isfinite(poses).all() and max(errors)<.62,errors
+              return np.asarray(poses),errors
+          
+          class TrackCourse(UnifiedCourse):
+              def __init__(self,xml,training=False,poses=None):
+                  self.offset=0.
+                  self.warm_chance=.5
+                  self.poses=poses
+                  super().__init__(xml,training)
+                  self.observation_space=Box(-np.inf,np.inf,(151+EXTRA,),dtype=np.float32)
+                  super().reset(seed=340001,options={"side":0})
+                  self.geo=Geometry(self)
+              def gait_phase(self):return (self.count*self.dt/PERIOD+self.offset)%1.
+              def task_obs(self,feet):
+                  t=2*np.pi*self.gait_phase()
+                  return np.r_[super().task_obs(feet),np.float32(np.sin(t)),np.float32(np.cos(t))].astype(np.float32)
+              def reset(self,*,seed=None,options=None):
+                  _,info=super().reset(seed=seed,options=options)
+                  self.offset=.50 if self.side==0 else 0.
+                  if self.training_mode and self.poses is not None and self.np_random.random()<self.warm_chance:
+                      n=len(self.poses);k=int(self.np_random.integers(n))
+                      phase=k/n
+                      self.offset=phase
+                      angle=self.poses[k]
+                      v=(self.poses[(k+1)%n]-self.poses[(k-1)%n])*n/(2*PERIOD)
+                      self.state.qpos[self.qidx]=angle
+                      self.state.qvel[self.vidx]=np.clip(v,-4.,4.)
+                      self.state.qvel[2]=-SPEED
+                      self.side=int(not bool(np.argmax(at(CONTACT,phase))))
+                      self.initial_side=self.side
+                      mj.mj_forward(self.model,self.state)
+                      self.state.qpos[1]+=.001-float(self._sole_bottom().min())
+                      mj.mj_forward(self.model,self.state)
+                      self.setup_target(first=True)
+                  return self.task_obs(self._contacts()[0]),info
+              def step(self,a):
+                  obs,r,done,cut,z=super().step(a)
+                  assert not np.any(self.state.xfrc_applied)
+                  if self.training_mode and not (done or cut):
+                      phase=self.gait_phase()
+                      pose=float(np.average(np.mean((self.geo.vectors(self.state)-self.geo.goal(phase))**2,axis=1),weights=WEIGHT))
+                      feet,_=self._contacts()
+                      forward=float(-self.state.qvel[2])
+                      r+=.94*np.exp(-4.5*pose)+.32*np.exp(-((forward-SPEED)/.38)**2)
+                      r+=.10*(1.-np.mean(abs(feet.astype(float)-at(CONTACT,phase))))
+                      r+=.08*np.exp(-((self.state.qpos[1]-self.height-.35*float(at(HEIGHT,phase)))/.11)**2)
+                      if forward<0:r-=.28*min(1.,-forward/.3)
+                  return obs,float(r),done,cut,z
+          
+          def eval_track(xml,policy,seeds):
+              e=TrackCourse(xml)
+              rows=[]
+              for i,seed in enumerate(seeds):
+                  obs,_=e.reset(seed=seed,options={"side":i%2})
+                  poses=[]; first=True
+                  while True:
+                      if first:
+                          assert e.poses is None and not e.training_mode
+                          first=False
+                      obs,_,d,t,z=e.step(policy(obs))
+                      poses.append(float(np.sqrt(np.mean((e.geo.vectors(e.state)-e.geo.goal(e.gait_phase()))**2))))
+                      if d or t:break
+                  marks=z["footfalls"]
+                  gaps=[y["seconds"]-x["seconds"] for x,y in zip(marks,marks[1:])]
+                  good=len(marks)==4 and z["success"] and max(gaps)<=.85 and z["speed_m_s"]>=.24 and all(x["side"]!=y["side"] for x,y in zip(marks,marks[1:]))
+                  rows.append(dict(seed=seed,side=i%2,good=good,pose_rmse=float(np.mean(poses)),**z))
+              q=dict(trials=len(rows),steps=[sum(x["completed_steps"]>=i for x in rows) for i in range(1,5)],
+                     qualified=sum(x["good"] for x in rows),qualified_by_side=[sum(x["good"] and x["side"]==i for x in rows) for i in (0,1)],
+                     mean_speed_m_s=float(np.mean([x["speed_m_s"] for x in rows])),mean_pose_rmse=float(np.mean([x["pose_rmse"] for x in rows])))
+              return q,rows
+          
+          def track_rank(q):return (q["qualified"],*reversed(q["steps"]),q["mean_speed_m_s"],-q["mean_pose_rmse"])
+          
+          class TrackReview(BaseCallback):
+              def __init__(self,xml,out,key):
+                  super().__init__()
+                  self.xml=xml;self.out=out;self.best=key;self.next=0;self.deadline=time.monotonic()+22*60
+              def _on_step(self):return time.monotonic()<self.deadline
+              def _on_rollout_start(self):
+                  prob=max(0.,.70*(1.-self.num_timesteps/112000.))
+                  self.training_env.set_attr("warm_chance",prob)
+                  if self.num_timesteps>=self.next:
+                      self.next=self.num_timesteps+16384
+                      self.check()
+              def check(self):
+                  q,_=eval_track(self.xml,frozen_unified(self.model),VAL)
+                  print("WALK_FULL_BODY_PROGRESS",self.num_timesteps,json.dumps(q),flush=True)
+                  if track_rank(q)>self.best:
+                      self.best=track_rank(q);self.model.save(self.out/"policy.zip")
+          
+          def main():
+              torch.set_num_threads(1)
+              xml=Path("warm/angelina.xml").read_text()
+              old=PPO.load("unified/policy.zip",device="cpu")
+              poses,errs=make_reference_poses(xml)
+              out=Path("walk_results");out.mkdir()
+              np.save(out/"reference_joint_poses.npy",poses)
+              print("FULL_BODY_REFERENCE_CHECK",len(poses),len(ORDER),float(np.median(errs)),max(errs),flush=True)
+              env=SubprocVecEnv([partial(TrackCourse,xml,True,poses) for _ in range(4)],start_method="spawn")
+              try:
+                  net=PPO("MlpPolicy",env,learning_rate=1.1e-4,policy_kwargs=old.policy_kwargs,device="cpu",seed=150070)
+                  new=net.policy.state_dict()
+                  initial=old.policy.state_dict()
+                  assert set(new)==set(initial)
+                  for k,v in new.items():
+                      q=initial[k]
+                      if v.shape==q.shape:v.copy_(q)
+                      else:
+                          assert v.shape[0]==q.shape[0] and v.shape[1]==q.shape[1]+2
+                          v.zero_();v[:,:q.shape[1]].copy_(q)
+                  net.policy.load_state_dict(new)
+                  net.save(out/"policy.zip")
+                  base,_=eval_track(xml,frozen_unified(net),TEST)
+                  val,_=eval_track(xml,frozen_unified(net),VAL)
+                  hook=TrackReview(xml,out,track_rank(val))
+                  net.learn(221184,callback=hook,reset_num_timesteps=True)
+                  hook.check()
+              finally: env.close()
+              result,rows=eval_track(xml,frozen_unified(PPO.load(out/"policy.zip",device="cpu")),TEST)
+              report={"baseline":base,"after":result,"passed":result["qualified"]>=75 and min(result["qualified_by_side"])>=35,
+                      "reference_sha":hashlib.sha256(REF_PATH.read_bytes()).hexdigest(),"whole_body_channels":len(ORDER),"phase_inputs":2,
+                      "reference_initialization_for_training_only":True,"evaluation": "ordinary standing, motor policy, no pose playback or external force",
+                      "retarget_median_rmse":float(np.median(errs)),"timesteps":net.num_timesteps}
+              print("WALK_FULL_BODY_FINAL",json.dumps(report),flush=True)
+              (out/"report.json").write_text(json.dumps({"summary":report,"rows":rows},indent=2))
+          
+          if __name__=="__main__":main()
+          PY
+          cat > feedback_train/walk_pose_torque.py <<'PY'
+          """Diagnostic: can ordinary actuator torques track the retargeted joint cycle?"""
+          from walk_full_body import *
+          from night_locomotion import base
+          
+          def ref(q, phase):
+              a=(phase%1)*len(q)
+              i=int(a)
+              return q[i]*(1-(a-i))+q[(i+1)%len(q)]*(a-i)
+          
+          def control(e,poses,phase,kp,kd,period,blend_origin=None,blend=1.):
+              angle=ref(poses,phase)
+              goal_vel=(ref(poses,phase+.012)-ref(poses,phase-.012))/(.024*period)
+              if blend_origin is not None:
+                  angle=(1-blend)*blend_origin+blend*angle
+                  goal_vel*=blend
+              return np.clip(kp*(angle-e.state.qpos[e.qidx])+kd*(goal_vel-e.state.qvel[e.vidx]),-1,1)
+          
+          def run(e,poses,seed,side,kp,kd,period,seeded,start_phase=None):
+              e.reset(seed=seed,options={"side":side})
+              phase=(.0 if side==0 else .5) if start_phase is None else float(start_phase)
+              d,m=e.state,e.model
+              if seeded:
+                  d.qpos[e.qidx]=ref(poses,phase)
+                  d.qvel[e.vidx]=(ref(poses,phase+.012)-ref(poses,phase-.012))/(.024*period)
+                  d.qvel[2]=-SPEED
+                  mj.mj_forward(m,d)
+                  d.qpos[1]+=.003-float(e._sole_bottom().min())
+                  mj.mj_forward(m,d)
+              # Initial-state ablation only; no state writes or external force once stepping.
+              start_z=float(d.qpos[2]); origin=d.qpos[e.qidx].copy()
+              off=e._sole_xy().copy();last_contact=e._contacts()[0].copy(); air=np.zeros(2); landed=[]
+              sat=[]; err=[]; failed=False; reason="duration"; dt=e.dt
+              for i in range(int(4.2/dt)):
+                  t=i*dt
+                  frac=t/period+phase
+                  u=control(e,poses,frac,kp,kd,period,origin,1. if seeded else min(t/.32,1.))
+                  d.ctrl[:]=base.ACTION_SCALE*u
+                  mj.mj_step(m,d,nstep=base.FRAME_SKIP)
+                  mj.mj_forward(m,d)
+                  assert not np.any(d.xfrc_applied) and not np.any(d.qfrc_applied)
+                  contact,hit=e._contacts()
+                  pressure=e._load()
+                  sat.append(float(np.mean(abs(u)>.999)))
+                  err.append(float(np.sqrt(np.mean((d.qpos[e.qidx]-ref(poses,frac))**2))))
+                  if hit or not np.isfinite(d.qpos).all() or e._upright()[1]<.72 or d.qpos[1]<e.height-.27:
+                      failed=True;reason="fall";break
+                  xy=e._sole_xy()
+                  for j in range(2):
+                      if not contact[j]:
+                          if last_contact[j]: off[j]=xy[j].copy()
+                          air[j]+=dt
+                      elif pressure[j]>=.12 and air[j]>=.07-1e-8:
+                          if -float(xy[j,1]-off[j][1])>=.08:
+                              landed.append((j,round(t+dt,4)))
+                          air[j]=0
+                      elif pressure[j]>=.12:
+                          air[j]=0
+                  last_contact=contact.copy()
+              n=0; peak=0; prev=None
+              for foot,t in landed:
+                  n=n+1 if prev is None or (foot!=prev[0] and t-prev[1]<=.85) else 1
+                  prev=(foot,t);peak=max(peak,n)
+              return dict(seed=seed,side=side,seeded=seeded,kp=kp,kd=kd,period=period,fell=failed,
+                          reason=reason,seconds=round((i+1)*dt,4),distance_m=start_z-float(d.qpos[2]),
+                          contacts=landed,alternating=peak,saturation=float(np.mean(sat)),joint_rmse=float(np.mean(err)))
+          
+          def legacy(xml,poses,config):
+              kp,kd,period=config
+              e=TrackCourse(xml)
+              rows=[]
+              for i,seed in enumerate(TEST):
+                  _,_=e.reset(seed=seed,options={"side":i%2})
+                  init=e.state.qpos[e.qidx].copy()
+                  start_phase=0.5 if i%2 else 0.
+                  while True:
+                      t=e.count*e.dt
+                      act=control(e,poses,start_phase+t/period,kp,kd,period,init,min(t/.32,1.))
+                      if e.side: act=e.mirror_motor(act)
+                      _,_,done,cut,z=e.step(act)
+                      if done or cut: break
+                  marks=z["footfalls"]
+                  gaps=[y["seconds"]-x["seconds"] for x,y in zip(marks,marks[1:])]
+                  valid=len(marks)==4 and z["success"] and max(gaps)<=.85 and z["speed_m_s"]>=.24 and all(x["side"]!=y["side"] for x,y in zip(marks,marks[1:]))
+                  rows.append((i%2,valid,z))
+              return dict(steps=[sum(r[2]["completed_steps"]>=i for r in rows) for i in range(1,5)],
+                          qualified_by_side=[sum(v and s==j for s,v,_ in rows) for j in (0,1)],
+                          mean_speed_m_s=float(np.mean([z["speed_m_s"] for _,_,z in rows])))
+          
+          def score(rows):
+              return dict(trials=len(rows),two=sum(x["alternating"]>=2 for x in rows),
+                          four=sum(x["alternating"]>=4 and not x["fell"] for x in rows),
+                          survival=sum(not x["fell"] for x in rows),
+                          median_seconds=float(np.median([x["seconds"] for x in rows])),
+                          median_forward=float(np.median([x["distance_m"] for x in rows])),
+                          median_joint_rmse=float(np.median([x["joint_rmse"] for x in rows])))
+          
+          def main():
+              xml=Path("warm/angelina.xml").read_text();poses,errs=make_reference_poses(xml)
+              e=TrackCourse(xml);all_rows=[];scan=[]
+              for kp in (.65,1.4,3.2,6.0):
+                for kd in (.045,.15):
+                 for period in (1.10,1.38,1.65):
+                  cfg=(kp,kd,period)
+                  a=[];b=[]
+                  for i in range(8):
+                      a.append(run(e,poses,851000+i,i%2,*cfg,False))
+                      b.append(run(e,poses,851000+i,i%2,*cfg,True))
+                  all_rows+=a+b
+                  scan.append((cfg,score(a),score(b)))
+              best=max(scan,key=lambda row:(row[1]["four"],row[1]["two"],row[2]["four"],row[1]["median_seconds"],-row[1]["median_joint_rmse"]))
+              validation={"standing":[],"seeded":[]}
+              for i in range(32):
+                  for mode in validation:
+                      validation[mode].append(run(e,poses,852000+i,i%2,*best[0],mode=="seeded"))
+              result=dict(variants=len(scan),search_trials=len(all_rows),config=best[0],
+                          heldout={mode:score(rows) for mode,rows in validation.items()},
+                          unchanged_gate=legacy(xml,poses,best[0]))
+              print("WALK_PD_DIAGNOSTIC_FINAL",json.dumps(result),flush=True)
+              out=Path("walk_results");out.mkdir()
+              (out/"report.json").write_text(json.dumps(dict(result=result,scan=scan,validation=validation,rows=all_rows)))
+          if __name__=="__main__":main()
+          PY
+          cat > feedback_train/walk_support_geometry.py <<'PY'
+          """Geometry only: test if a reference pose has a meaningful sole support polygon."""
+          from walk_full_body import *
+          from itertools import product
+          from scipy.spatial import ConvexHull, QhullError
+          SIGNS=np.asarray(list(product((-1.,1.),repeat=3)))
+          
+          class SupportGeometry:
+              def __init__(self,e):
+                  self.m=e.model
+                  self.d=mj.MjData(self.m)
+                  self.d.qpos[:]=e.state.qpos
+                  self.soles=np.asarray(e.soles)
+                  self.local=[]
+                  theta=np.linspace(0,np.pi,9)
+                  phi=np.linspace(0,2*np.pi,24,endpoint=False)
+                  sample=np.asarray([(np.sin(a)*np.cos(b),np.sin(a)*np.sin(b),np.cos(a)) for a in theta for b in phi])
+                  for g in self.soles:
+                      kind=int(self.m.geom_type[g]);size=self.m.geom_size[g]
+                      if kind==int(mj.mjtGeom.mjGEOM_BOX): points=size*SIGNS
+                      elif kind in (int(mj.mjtGeom.mjGEOM_CAPSULE),int(mj.mjtGeom.mjGEOM_SPHERE)):
+                          points=size[0]*sample
+                          if kind==int(mj.mjtGeom.mjGEOM_CAPSULE):
+                              points[:,2]+=np.where(sample[:,2]>=0.,size[1],-size[1])
+                      elif kind==int(mj.mjtGeom.mjGEOM_ELLIPSOID): points=size*sample
+                      else: raise ValueError(f"unsupported sole geometry {kind}")
+                      self.local.append(points)
+                  if len(self.local[0])!=len(self.local[1]): raise ValueError("asymmetric sole types")
+                  self.local=np.stack(self.local)
+                  self.qi=e.qidx
+                  self.low,self.high=self.m.jnt_range[e.hinges].T
+                  self.geo=Geometry(e)
+              def pose(self,q):
+                  self.d.qpos[self.qi]=q
+                  mj.mj_forward(self.m,self.d)
+                  x=self.d.geom_xpos[self.soles]
+                  r=self.d.geom_xmat[self.soles].reshape(-1,3,3)
+                  corners=x[:,None,:]+np.einsum("bij,bkj->bki",r,self.local)
+                  return corners, self.d.subtree_com[0].copy()
+              def score(self,q,active,frac):
+                  c,com=self.pose(q)
+                  y=c[:,:,1]; bottom=y.min(axis=1)
+                  base=float(np.min(bottom[active]))
+                  gap=bottom-base
+                  points=[s[(s[:,1]-base)<=.025][:,[0,2]] for s,is_active in zip(c,active) if is_active]
+                  hull_points=np.concatenate(points)
+                  try:
+                      hull=ConvexHull(hull_points)
+                      margin=float(np.min(-(hull.equations[:,:2]@com[[0,2]]+hull.equations[:,2])))
+                      area=float(hull.volume)
+                  except QhullError:
+                      margin=-float(np.linalg.norm(hull_points.mean(axis=0)-com[[0,2]]));area=0.
+                  planted=bool(np.all(abs(gap[active])<=.012) and np.all(gap[~active]>=.017))
+                  err=float(np.sqrt(np.average(np.mean((self.geo.vectors(self.d)-self.geo.goal(frac))**2,axis=1),weights=WEIGHT)))
+                  valid=planted and area>=.001 and margin>=.005
+                  return dict(gap_m=gap.tolist(),static_margin_m=margin,area_m2=area,planned_contact_geometry=planted,pose_rmse=err,valid=valid)
+              def fit(self,orig,active,frac):
+                  target=self.geo.goal(frac)
+                  def residual(q):
+                      c,com=self.pose(q)
+                      bottom=c[:,:,1].min(axis=1)
+                      d=bottom-bottom[active].mean()
+                      span=c[active].reshape(-1,3)[:,[0,2]]
+                      center=span.mean(axis=0)
+                      # Center planning bias only. Verification uses actual near-floor sole corners and polygon.
+                      contact_tilt=(c[active,:,1].max(axis=1)-c[active,:,1].min(axis=1))
+                      return np.r_[((self.geo.vectors(self.d)-target)*WEIGHT[:,None]).ravel(),
+                                   .10*(q-orig), 12*d[active], 9*np.maximum(0.,.022-d[~active]),
+                                   5*(com[[0,2]]-center), 4*np.maximum(0.,contact_tilt-.025)]
+                  return least_squares(residual,np.clip(orig,self.low+1e-5,self.high-1e-5),
+                                       bounds=(self.low+1e-6,self.high-1e-6),max_nfev=45).x
+          
+          def summary(rows,k):
+              v=[r[k] for r in rows]
+              return dict(phases=len(v),valid=sum(x["valid"] for x in v),planned_contact=sum(x["planned_contact_geometry"] for x in v),
+                          median_static_margin_m=float(np.median([x["static_margin_m"] for x in v])),
+                          median_pose_rmse=float(np.median([x["pose_rmse"] for x in v])))
+          def main():
+              xml=Path("warm/angelina.xml").read_text()
+              poses,_=make_reference_poses(xml)
+              e=TrackCourse(xml)
+              g=SupportGeometry(e)
+              rows=[]; fitted=[]; aerial=[]
+              for i,q in enumerate(poses):
+                  frac=i/len(poses)
+                  scheduled=at(CONTACT,frac)
+                  active=scheduled>=.5
+                  if not active.any():
+                      aerial.append(i);fitted.append(q);continue
+                  after=g.fit(q,active,frac)
+                  fitted.append(after)
+                  rows.append(dict(phase=i,planned=active.tolist(),original=g.score(q,active,frac),contact_fit=g.score(after,active,frac)))
+              assert len(rows)>=16 and len(fitted)==len(poses)
+              result=dict(sampled=len(poses),noncontact_phases=aerial,original=summary(rows,"original"),
+                          contact_fit=summary(rows,"contact_fit"),single_support={} )
+              for side in (0,1):
+                  subset=[r for r in rows if sum(r["planned"])==1 and r["planned"][side]]
+                  if subset: result["single_support"][str(side)]={k:summary(subset,k) for k in ("original","contact_fit")}
+              result["scope"]="static pose geometry only; no terrain force, no dynamic walking claim; walking gate unchanged"
+              print("WALK_SUPPORT_GEOMETRY_FINAL",json.dumps(result),flush=True)
+              out=Path("walk_results");out.mkdir()
+              np.save(out/"contact_aware_joint_poses.npy",np.asarray(fitted))
+              (out/"report.json").write_text(json.dumps(dict(result=result,rows=rows)))
+          if __name__=="__main__":main()
+          PY
+          cat > feedback_train/walk_contact_dynamics.py <<'PY'
+          """Paired physical trials with identical seeds and motor limits."""
+          from walk_pose_torque import *
+          
+          def smooth(q,bad):
+              out=q.copy()
+              n=len(q)
+              for i in bad:
+                  l=next((j for j in range(1,n) if (i-j)%n not in bad),None)
+                  r=next((j for j in range(1,n) if (i+j)%n not in bad),None)
+                  if l is not None and r is not None:
+                      out[i]=(q[(i-l)%n]*r+q[(i+r)%n]*l)/(l+r)
+              return .76*out+.12*(np.roll(out,1,axis=0)+np.roll(out,-1,axis=0))
+          
+          def metrics(rows):
+              return dict(**score(rows),median_saturation=float(np.median([x["saturation"] for x in rows])),
+                          any_contact=sum(bool(x["contacts"]) for x in rows))
+          
+          def main():
+              xml=Path("warm/angelina.xml").read_text()
+              raw,_=make_reference_poses(xml)
+              p=Path("contact_ref")
+              fitted=np.load(p/"contact_aware_joint_poses.npy",allow_pickle=False)
+              prior=json.loads((p/"report.json").read_text())
+              assert fitted.shape==raw.shape and np.isfinite(fitted).all()
+              holes=set(prior["result"]["noncontact_phases"])|{r["phase"] for r in prior["rows"] if not r["contact_fit"]["valid"]}
+              curves={"original":raw,"contact_fit":fitted,"contact_fit_smooth":smooth(fitted,holes)}
+              e=TrackCourse(xml)
+              configs=[(k,d,t) for k in (.65,1.4,3.2,6.) for d in (.045,.15) for t in (1.1,1.38,1.65)]
+              def sample(q,cfg,seed,n):
+                  return {mode:[run(e,q,seed+i,i%2,*cfg,mode=="seeded",start_phase=(i*7%33)/33 if mode=="seeded" else None)
+                                for i in range(n)] for mode in ("standing","seeded")}
+              def pair(rows):
+                  return {mode:metrics(rs) for mode,rs in rows.items()}
+              grid=[]
+              for name,q in curves.items():
+                  for cfg in configs:
+                      grid.append(dict(name=name,cfg=cfg,**pair(sample(q,cfg,872000,12))))
+              def rank(x):
+                  a,b=x["standing"],x["seeded"]
+                  return (a["four"],a["two"],b["four"],b["two"],a["any_contact"],b["any_contact"],
+                          a["median_seconds"],b["median_seconds"],-b["median_joint_rmse"])
+              best={name:max((x for x in grid if x["name"]==name),key=rank)["cfg"] for name in curves}
+              hold={}; all_rows={}; outcomes={}
+              for name,q in curves.items():
+                  all_rows[name]={};hold[name]={}
+                  for label,cfg in (("same_controller",(.65,.15,1.1)),("selected_controller",best[name])):
+                      rows=sample(q,cfg,873000,32)
+                      hold[name][label]=dict(config=cfg,**pair(rows))
+                      all_rows[name][label]=rows
+                  outcomes[name]=legacy(xml,q,best[name])
+              result=dict(variants=len(grid),phases_interpolated_for_smooth_variant=sorted(holes),
+                          validation_trials=len(grid)*24,heldout=hold,unchanged_gate=outcomes)
+              print("WALK_CONTACT_DYNAMICS_FINAL",json.dumps(result),flush=True)
+              out=Path("walk_results");out.mkdir()
+              (out/"report.json").write_text(json.dumps(dict(result=result,grid=grid,heldout_rows=all_rows)))
+          if __name__=="__main__":main()
+          PY
+          cat > feedback_train/walk_source_contact.py <<'PY'
+          """Test the measured contact-label correction without tuning the actuators."""
+          from walk_pose_torque import *
+          from walk_support_geometry import SupportGeometry,summary
+          def main():
+              assert hashlib.sha256(REF_PATH.read_bytes()).hexdigest()=="afa1be614f3ec33a3aabd0fbae8f5b53f9fd9967cbe04949dc94548789b0883f"
+              assert all(max(x)>=.5 for x in CONTACT)
+              assert CONTACT.sum(axis=0).tolist()==[34.,35.]
+              xml=Path("warm/angelina.xml").read_text()
+              raw,_=make_reference_poses(xml)
+              old=np.load("contact_ref/contact_aware_joint_poses.npy",allow_pickle=False)
+              assert old.shape==raw.shape
+              e=TrackCourse(xml)
+              g=SupportGeometry(e)
+              current=[]; rows=[]
+              for i,q in enumerate(raw):
+                  frac=i/len(raw)
+                  active=at(CONTACT,frac)>=.5
+                  assert active.any()
+                  fitted=g.fit(q,active,frac)
+                  current.append(fitted)
+                  rows.append(dict(phase=i,planned=active.tolist(),raw=g.score(q,active,frac),
+                                   previous=g.score(old[i],active,frac),corrected=g.score(fitted,active,frac)))
+              current=np.asarray(current)
+              cfg=(.65,.15,1.1)
+              physics={}; checks={}
+              for label,curve in (("previous",old),("corrected",current)):
+                  checks[label]={}
+                  physics[label]={}
+                  for mode in ("standing","phase"):
+                      rs=[run(e,curve,874000+i,i%2,*cfg,mode=="phase",start_phase=(i*7%33)/33 if mode=="phase" else None) for i in range(32)]
+                      physics[label][mode]=rs
+                      checks[label][mode]=score(rs)
+              out=Path("walk_results");out.mkdir()
+              np.save(out/"contact_aware_joint_poses.npy",current)
+              result=dict(source=REF["contact_proxy_provenance"],geometry={k:summary(rows,k) for k in ("raw","previous","corrected")},
+                          diagnostic_dynamic_tests=checks,unchanged_ready_gate=legacy(xml,current,cfg))
+              print("WALK_RECALIBRATED_CONTACT_FINAL",json.dumps(result),flush=True)
+              (out/"report.json").write_text(json.dumps(dict(result=result,geometry_rows=rows,physics_rows=physics)))
+          if __name__=="__main__":main()
+          PY
+          python -m py_compile feedback_train/walk_source_contact.py
+          python -m py_compile feedback_train/walk_support_geometry.py feedback_train/walk_pose_torque.py feedback_train/walk_contact_dynamics.py
+          python -m py_compile feedback_train/night_locomotion.py feedback_train/walk_unified_phase.py feedback_train/walk_full_body.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1 scipy==1.15.3
+      - run: python -u feedback_train/walk_source_contact.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-walk-mocap-contact-audit
+          path: walk_results/
+          if-no-files-found: ignore
+          retention-days: 14
