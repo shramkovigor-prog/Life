@@ -1,0 +1,44 @@
+name: Life - run the native physics bridge without the editor
+on:
+  push:
+    branches: [motor-ai-godot-runtime-test]
+    paths: ['.github/workflows/motor-ai-godot-runtime-test.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  linux-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: life-godot-native-linux
+          run-id: 48216645426
+          github-token: ${{github.token}}
+          path: result
+      - name: Run the native bridge in the standalone engine
+        run: |
+          set -euo pipefail
+          project="$PWD/result/project"
+          test -s "$project/check.gd"
+          ldd "$project/bin/linux/liblife_physics.so" | tee result/ldd.txt
+          ! grep -q 'not found' result/ldd.txt
+          mkdir -p "$project/.godot"
+          printf '%s\n' 'res://life_physics.gdextension' >"$project/.godot/extension_list.cfg"
+          curl -fsSL --retry 2 https://github.com/godotengine/godot/releases/download/4.6.1-stable/Godot_v4.6.1-stable_linux.x86_64.zip -o godot.zip
+          unzip -q godot.zip
+          godot="$PWD/Godot_v4.6.1-stable_linux.x86_64"
+          timeout 35 "$godot" --headless --path "$project" --script res://check.gd 2>&1 | tee result/test.txt
+          grep -q '^GODOT_NATIVE_PHYSICS_PASS' result/test.txt
+          printf 'Godot Linux standalone runtime only. Not Android or game-skill testing.\n' > result/scope.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: life-godot-native-runtime-proof
+          path: |
+            result/ldd.txt
+            result/test.txt
+            result/scope.txt
+          if-no-files-found: ignore
+          retention-days: 14
