@@ -41,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p result/project/bin
-          printf '{"enabled_classes":["RefCounted"]}\n' > binding-profile.json
+          python3 -c 'import json; p=json.load(open("godot-cpp/test/build_profile.json")); p["enabled_classes"].append("RefCounted"); print(json.dumps(p))' > binding-profile.json
           cat > CMakeLists.txt <<'CMAKE'
           cmake_minimum_required(VERSION 3.20)
           project(life_native_physics LANGUAGES CXX)
@@ -57,6 +57,7 @@ jobs:
           #include <godot_cpp/core/class_db.hpp>
           #include <godot_cpp/godot.hpp>
           #include <godot_cpp/variant/packed_float64_array.hpp>
+          #include <godot_cpp/variant/char_string.hpp>
           #include <mujoco/mujoco.h>
           #include <algorithm>
           #include <cmath>
