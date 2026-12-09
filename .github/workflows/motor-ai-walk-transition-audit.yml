@@ -1,0 +1,125 @@
+name: Angelina - diagnose the second support transition
+on:
+  push:
+    branches: [motor-ai-walk-transition-audit]
+    paths: ['.github/workflows/motor-ai-walk-transition-audit.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-walk-foot-tracking
+          run-id: 48260289170
+          github-token: ${{github.token}}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-lift-mirror
+          run-id: 48133339366
+          github-token: ${{github.token}}
+          path: lift
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-support-v4
+          run-id: 48180487955
+          github-token: ${{github.token}}
+          path: warm
+      - run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("feedback_train/night_locomotion.py")
+          s=p.read_text()
+          a='use_guide=not self.foot_lifted and (self.mode!="run" or self.progress_count==0)'
+          assert s.count(a)==1
+          p.write_text(s.replace(a,'use_guide=not self.foot_lifted and (self.progress_count==0 or getattr(self,"rearm",False))'))
+          PY
+          cat > feedback_train/walk_transition_audit.py <<'PY'
+          from collections import Counter
+          from pathlib import Path
+          import json
+          import numpy as np
+          import torch
+          from stable_baselines3 import PPO
+          from night_locomotion import Course, FrozenLift
+          from night_recovery import TEST
+          
+          def test(xml, guide, actor, mode):
+              env = Course(xml, "walk", guide)
+              env.rearm = mode == "rearm"
+              rows = []
+              for i, seed in enumerate(TEST):
+                  obs,_ = env.reset(seed=seed, options={"side": i % 2})
+                  stage2 = []
+                  first = None
+                  while True:
+                      phase, swing = env.progress_count, env.side
+                      stance = 1 - swing
+                      pose = env.pose.copy()
+                      zero = env.zero_height.copy()
+                      obs,_,done,cut,z = env.step(actor.predict(obs, deterministic=True)[0])
+                      if phase == 0 and env.progress_count:
+                          first = {"time": z["time_s"], "target": env.distance,
+                                   "gap": float(env.pose[env.side,1]-env.pose[1-env.side,1])}
+                      if phase == 1:
+                          feet, hit = env._contacts()
+                          press = env._load()
+                          xy = env._sole_xy()
+                          bottom = env._sole_bottom()
+                          dx, dz = xy[swing] - pose[swing]
+                          stage2.append({"t": round(z["time_s"],4), "feet": feet.tolist(),
+                                         "pressure": press.tolist(), "hit": bool(hit),
+                                         "upright": float(env._upright()[1]),
+                                         "lifted": bool(env.foot_lifted), "held": env.held,
+                                         "clear": float(bottom[swing]-zero[swing]),
+                                         "ahead": float(-dz), "lateral": float(abs(dx)),
+                                         "support_slide": float(np.linalg.norm(xy[stance]-pose[stance]))})
+                      if done or cut: break
+                  rows.append({"seed":seed, "side":i%2, "reason":z["reason"], "first":first, "stage2":stage2,
+                               "count":z["completed_steps"], "speed":z["speed_m_s"]})
+              def classify(r):
+                  if r["count"] >= 2: return "completed"
+                  if not r["first"]: return "no_first"
+                  s=r["stage2"]
+                  if not s: return "no_second_tick"
+                  if not any(x["lifted"] for x in s): return "no_second_lift"
+                  if not any(abs(x["ahead"]-r["first"]["target"])<=.035 and x["lateral"]<=.045 for x in s): return "no_target_window"
+                  if not any(x["held"] for x in s): return "no_loaded_target_contact"
+                  return "target_not_held"
+              return {"breakdown":dict(Counter(classify(r) for r in rows)), "termination":dict(Counter(r["reason"] for r in rows)),
+                      "termination_after_first":dict(Counter(r["reason"] for r in rows if r["first"])),
+                      "mean_speed":float(np.mean([r["speed"] for r in rows])), "rows":rows}
+          
+          torch.set_num_threads(1)
+          xml=Path("warm/angelina.xml").read_text()
+          actor=PPO.load("previous/policy.zip",device="cpu")
+          guide=FrozenLift(PPO.load("lift/lift_policy.zip",device="cpu"))
+          out=Path("walk_results");out.mkdir()
+          report={x:test(xml,guide,actor,x) for x in ("matched","rearm")}
+          (out/"transition.json").write_text(json.dumps(report))
+          print("WALK_TRANSITION_FINAL",json.dumps({k:{m:v for m,v in s.items() if m!="rows"} for k,s in report.items()}),flush=True)
+          PY
+          python -m py_compile feedback_train/night_locomotion.py feedback_train/walk_transition_audit.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - run: python -u feedback_train/walk_transition_audit.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-walk-transition-audit
+          path: walk_results/
+          if-no-files-found: ignore
+          retention-days: 14
