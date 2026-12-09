@@ -1,0 +1,238 @@
+name: Life - Godot native physics bridge test
+on:
+  push:
+    branches: [motor-ai-godot-native-physics]
+    paths: ['.github/workflows/motor-ai-godot-native-physics.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  bridge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux, android-arm64]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-support-v4
+          run-id: 48180487955
+          github-token: ${{ github.token }}
+          path: model
+      - uses: actions/download-artifact@v4
+        if: matrix.target == 'android-arm64'
+        with:
+          name: life-android-arm64-physics-probe
+          run-id: 48204236917
+          github-token: ${{ github.token }}
+          path: android_mj
+      - name: Get pinned headers and Linux dependencies
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 10.0.0-stable https://github.com/godotengine/godot-cpp.git godot-cpp
+          git clone --depth 1 --branch 3.3.7 https://github.com/google-deepmind/mujoco.git mujoco-src
+          if [ '${{ matrix.target }}' = linux ]; then
+            curl -fsSL --retry 2 https://github.com/google-deepmind/mujoco/releases/download/3.3.7/mujoco-3.3.7-linux-x86_64.tar.gz | tar xz
+            test -e mujoco-3.3.7/lib/libmujoco.so
+          fi
+      - name: Build a native bridge that loads and steps Mujoco from Godot
+        run: |
+          set -euo pipefail
+          mkdir -p result/project/bin
+          printf '{"enabled_classes":["RefCounted"]}\n' > binding-profile.json
+          cat > CMakeLists.txt <<'CMAKE'
+          cmake_minimum_required(VERSION 3.20)
+          project(life_native_physics LANGUAGES CXX)
+          add_subdirectory(godot-cpp)
+          add_library(life_physics SHARED life_physics.cpp)
+          target_include_directories(life_physics PRIVATE mujoco-src/include)
+          target_compile_features(life_physics PRIVATE cxx_std_17)
+          target_link_libraries(life_physics PRIVATE godot::cpp "${MUJOCO_LIB}")
+          set_target_properties(life_physics PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN")
+          CMAKE
+          cat > life_physics.cpp <<'CPP'
+          #include <godot_cpp/classes/ref_counted.hpp>
+          #include <godot_cpp/core/class_db.hpp>
+          #include <godot_cpp/godot.hpp>
+          #include <godot_cpp/variant/packed_float64_array.hpp>
+          #include <mujoco/mujoco.h>
+          #include <algorithm>
+          #include <cmath>
+          
+          using namespace godot;
+          
+          class LifeNativePhysics : public RefCounted {
+              GDCLASS(LifeNativePhysics, RefCounted)
+              mjModel *model = nullptr;
+              mjData *data = nullptr;
+              void clear() {
+                  if (data) mj_deleteData(data);
+                  if (model) mj_deleteModel(model);
+                  data = nullptr; model = nullptr;
+              }
+          protected:
+              static void _bind_methods() {
+                  ClassDB::bind_method(D_METHOD("load_model","xml"), &LifeNativePhysics::load_model);
+                  ClassDB::bind_method(D_METHOD("tick","controls","substeps"), &LifeNativePhysics::tick);
+                  ClassDB::bind_method(D_METHOD("positions"), &LifeNativePhysics::positions);
+                  ClassDB::bind_method(D_METHOD("simulation_time"), &LifeNativePhysics::simulation_time);
+                  ClassDB::bind_method(D_METHOD("contacts"), &LifeNativePhysics::contacts);
+                  ClassDB::bind_method(D_METHOD("actuators"), &LifeNativePhysics::actuators);
+              }
+          public:
+              ~LifeNativePhysics() override { clear(); }
+              String load_model(const String &xml) {
+                  clear();
+                  if (mj_version() != mjVERSION_HEADER) return "MuJoCo header / runtime mismatch";
+                  auto utf8 = xml.utf8();
+                  if (utf8.length() < 1 || utf8.length() > 2000000) return "Unexpected XML size";
+                  mjVFS fs; mj_defaultVFS(&fs);
+                  int rc = mj_addBufferVFS(&fs,"angelina.xml",utf8.get_data(),int(utf8.length()));
+                  char error[1024] = {};
+                  if (rc==0) model = mj_loadXML("angelina.xml",&fs,error,sizeof(error));
+                  mj_deleteVFS(&fs);
+                  if (rc != 0) return "Failed to create the in-memory XML file";
+                  if (!model) return String::utf8(error);
+                  data = mj_makeData(model);
+                  if (!data) { clear(); return "No simulation state"; }
+                  mj_forward(model,data);
+                  return "";
+              }
+              bool tick(const PackedFloat64Array &u, int count) {
+                  if (!data || u.size()!=model->nu || count<1 || count>16) return false;
+                  for (int i=0;i<model->nu;i++) if (!std::isfinite(u[i])) return false;
+                  for (int i=0;i<model->nu;i++) data->ctrl[i]=std::clamp(u[i],-1.,1.);
+                  mj_step(model,data,count); mj_forward(model,data);
+                  for (int i=0;i<model->nq;i++) if (!std::isfinite(data->qpos[i])) return false;
+                  return true;
+              }
+              PackedFloat64Array positions() const {
+                  PackedFloat64Array v;
+                  if (data) {
+                      v.resize(model->nq);
+                      for (int i=0;i<model->nq;i++) v.set(i,data->qpos[i]);
+                  }
+                  return v;
+              }
+              double simulation_time() const { return data ? data->time : 0.; }
+              int contacts() const { return data ? data->ncon : 0; }
+              int actuators() const { return model ? model->nu : 0; }
+          };
+          
+          static void init(ModuleInitializationLevel l) {
+              if (l == MODULE_INITIALIZATION_LEVEL_SCENE) GDREGISTER_CLASS(LifeNativePhysics);
+          }
+          static void shutdown(ModuleInitializationLevel) {}
+          extern "C" GDExtensionBool GDE_EXPORT life_native_init(
+              GDExtensionInterfaceGetProcAddress address, GDExtensionClassLibraryPtr library,
+              GDExtensionInitialization *initialization) {
+              GDExtensionBinding::InitObject o(address,library,initialization);
+              o.register_initializer(init); o.register_terminator(shutdown);
+              o.set_minimum_library_initialization_level(MODULE_INITIALIZATION_LEVEL_SCENE);
+              return o.init();
+          }
+          CPP
+          args=()
+          if [ '${{ matrix.target }}' = android-arm64 ]; then
+            NDK="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
+            args+=("-DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_shared)
+            mj="$PWD/android_mj/libmujoco.so"
+            libdir=result/project/bin/arm64
+          else
+            mj="$PWD/mujoco-3.3.7/lib/libmujoco.so"
+            libdir=result/project/bin/linux
+          fi
+          mkdir -p "$libdir"
+          cmake -S . -B b -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DGODOTCPP_API_VERSION=4.6 \
+            -DGODOTCPP_TARGET=template_debug "-DGODOTCPP_BUILD_PROFILE=$PWD/binding-profile.json" \
+            "-DMUJOCO_LIB=$mj" "${args[@]}"
+          cmake --build b --target life_physics --parallel 4
+          cp b/liblife_physics.so "$libdir"/
+          cp -L "$mj" "$libdir/libmujoco.so"
+          if [ '${{ matrix.target }}' = linux ]; then
+            soname="$(readelf -d "$libdir/libmujoco.so" | sed -n 's/.*(SONAME).*\[\([^]]*\)\].*/\1/p')"
+            if [ -n "$soname" ] && [ "$soname" != libmujoco.so ]; then
+              mv "$libdir/libmujoco.so" "$libdir/$soname"
+            fi
+          else
+            llvm="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+            cp "$llvm/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$libdir/"
+          fi
+          readelf -h -d "$libdir/liblife_physics.so" > result/elf.txt
+          nm -D "$libdir/liblife_physics.so" > result/symbols.txt
+          grep -q life_native_init result/symbols.txt
+          cp model/angelina.xml result/project/
+          cp life_physics.cpp CMakeLists.txt binding-profile.json result/
+          cp godot-cpp/LICENSE.md result/godot-cpp-LICENSE.md
+          cp mujoco-src/LICENSE result/mujoco-LICENSE
+          cat > result/project/project.godot <<'GODOT'
+          config_version=5
+          [application]
+          config/name="Life: проверка физики"
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          GODOT
+          cat > result/project/life_physics.gdextension <<'GDEX'
+          [configuration]
+          entry_symbol = "life_native_init"
+          compatibility_minimum = "4.6"
+          [libraries]
+          linux.x86_64 = "res://bin/linux/liblife_physics.so"
+          android.arm64 = "res://bin/arm64/liblife_physics.so"
+          [dependencies]
+          android.arm64 = {"res://bin/arm64/libmujoco.so": "", "res://bin/arm64/libc++_shared.so": ""}
+          GDEX
+          printf 'Godot bridge probe only, not the game and not trained motion.\n' > result/scope.txt
+      - name: Execute the native bridge in Godot 4.6.1 Linux
+        if: matrix.target == 'linux'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 2 https://github.com/godotengine/godot/releases/download/4.6.1-stable/Godot_v4.6.1-stable_linux.x86_64.zip -o godot.zip
+          unzip -q godot.zip
+          godot="$PWD/Godot_v4.6.1-stable_linux.x86_64"
+          cat > result/project/check.gd <<'GDSCRIPT'
+          extends SceneTree
+          
+          func _initialize():
+              if not ClassDB.class_exists("LifeNativePhysics"):
+                  printerr("LifeNativePhysics not registered")
+                  quit(2)
+                  return
+              var probe = ClassDB.instantiate("LifeNativePhysics")
+              var error = probe.load_model(FileAccess.get_file_as_string("res://angelina.xml"))
+              if error != "" or probe.actuators() != 39:
+                  printerr("Load failed: ", error)
+                  quit(3)
+                  return
+              var u := PackedFloat64Array()
+              u.resize(39)
+              var first: PackedFloat64Array = probe.positions()
+              var grounded := 0
+              for i in range(240):
+                  for j in range(39):
+                      u[j] = .01 * sin(.1 * float(i+j))
+                  if not probe.tick(u, 1):
+                      quit(4)
+                      return
+                  if probe.contacts() > 0:
+                      grounded += 1
+              var final: PackedFloat64Array = probe.positions()
+              if first.size() != 46 or final.size() != 46 or abs(probe.simulation_time()-.96) > .00001 or grounded <= 0 or abs(first[1]-final[1]) < .0001:
+                  quit(5)
+                  return
+              print("GODOT_NATIVE_PHYSICS_PASS ", grounded, " ", final[1])
+              quit()
+          GDSCRIPT
+          "$godot" --headless --path result/project --editor --import --quit 2>&1 | tee result/import.txt
+          "$godot" --headless --path result/project --script check.gd 2>&1 | tee result/test.txt
+          grep -q '^GODOT_NATIVE_PHYSICS_PASS' result/test.txt
+          rm -rf result/project/.godot
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: life-godot-native-${{ matrix.target }}
+          path: result/
+          if-no-files-found: ignore
+          retention-days: 14
