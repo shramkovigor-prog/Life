@@ -17,6 +17,17 @@ jobs:
           set -euo pipefail
           NDK="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
           test -f "$NDK/build/cmake/android.toolchain.cmake"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("upstream/src/engine/engine_util_errmem.c")
+          s=p.read_text()
+          a="  return _aligned_malloc(size, align);"
+          b="defined(__EMSCRIPTEN__)"
+          assert s.count(a)==1 and s.count(b)==1
+          s=s.replace(a,a+"\n#elif defined(__ANDROID__)\n  void* ptr = NULL;\n  return posix_memalign(&ptr, align, size) == 0 ? ptr : NULL;")
+          s=s.replace(b,b+" || defined(__ANDROID__)")
+          p.write_text(s)
+          PY
           printf 'ANDROID_NDK=%s\n' "$NDK" >> "$GITHUB_ENV"
           cmake -S upstream -B b -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel \
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
