@@ -1,0 +1,136 @@
+name: Angelina - measure weight transfer before the second lift
+on:
+  push:
+    branches: [motor-ai-walk-contact-handoff]
+    paths: ['.github/workflows/motor-ai-walk-contact-handoff.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-walk-foot-tracking
+          run-id: 48260289170
+          github-token: ${{github.token}}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-lift-mirror
+          run-id: 48133339366
+          github-token: ${{github.token}}
+          path: lift
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-support-v4
+          run-id: 48180487955
+          github-token: ${{github.token}}
+          path: warm
+      - run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("feedback_train/night_locomotion.py")
+          s=p.read_text()
+          a='use_guide=not self.foot_lifted and (self.mode!="run" or self.progress_count==0)'
+          assert s.count(a)==1
+          p.write_text(s.replace(a,'use_guide=not self.foot_lifted and (self.progress_count==0 or (getattr(self,"rearm",False) and not getattr(self,"search_action",False)))'))
+          PY
+          cat > feedback_train/walk_contact_handoff.py <<'PY'
+          from pathlib import Path
+          import json,math
+          import numpy as np
+          import torch
+          from stable_baselines3 import PPO
+          from night_locomotion import Course,FrozenLift
+          from night_recovery import TEST
+          
+          def features(e,com,prev):
+              foot=1-e.side; feet,_=e._contacts(); loads=e._load()
+              rel=com[[0,2]]-e._sole_xy()[foot]
+              v=(com-prev)[[0,2]]/e.dt
+              cp=rel+math.sqrt(max(.12,float(com[1]-e._sole_bottom()[foot]))/9.81)*v
+              return dict(fraction=float(loads[foot]/max(.05,loads.sum())),load=float(loads[foot]),
+                          ground=bool(feet[foot]),x=float(rel[0]),z=float(rel[1]),vx=float(v[0]),vz=float(v[1]),cx=float(cp[0]),cz=float(cp[1]))
+          
+          def evaluate(e,actor,lift,mode):
+              rows=[]
+              for i,seed in enumerate(TEST):
+                  obs,_=e.reset(seed=seed,options={"side":i%2})
+                  com=e.state.subtree_com[e.body].copy(); prev=com.copy()
+                  last=-1; row={"side":i%2,"seed":seed,"handoff":None,"before_lift":None,"release":None}
+                  while True:
+                      phase=e.progress_count
+                      if phase!=last: ready=0; armed=False
+                      a=actor(obs)
+                      if phase:
+                          f=features(e,com,prev)
+                          if phase==1 and row["handoff"] is None:row["handoff"]=f
+                          ok=f["ground"] and f["fraction"]>=.62 and f["load"]>=.50
+                          if mode=="capture":ok=ok and abs(f["cx"])<=.10 and -.09<=f["cz"]<=.19
+                          ready=ready+1 if ok else 0
+                          time=(e.count-e.phase_start)*e.dt
+                          if not armed and (mode=="immediate" or ready>=2 or time>=.25):
+                              armed=True
+                              if phase==1:row["release"]=dict(f,t=time,timeout=mode!="immediate" and ready<2)
+                          if not e.foot_lifted:
+                              la=lift(e.guide_obs(e._contacts()[0]))
+                              a=la if armed else .67*a+.33*la
+                      obs,_,done,cut,z=e.step(a)
+                      if phase==1 and row["before_lift"] is None and e.progress_count==1 and e.foot_lifted:row["before_lift"]=f
+                      last=phase
+                      prev,com=com,e.state.subtree_com[e.body].copy()
+                      if done or cut:break
+                  marks=z["footfalls"]
+                  gaps=[y["seconds"]-x["seconds"] for x,y in zip(marks,marks[1:])]
+                  qualified=len(marks)==4 and z["success"] and max(gaps)<=.85 and z["speed_m_s"]>=.24 and all(x["side"]!=y["side"] for x,y in zip(marks,marks[1:]))
+                  rows.append(dict(row,steps=z["completed_steps"],qualified=qualified,speed=z["speed_m_s"],reason=z["reason"]))
+              return rows
+          
+          def summarize(rows):
+              def median(stage,k):
+                  x=[r[stage][k] for r in rows if r[stage] is not None]
+                  return round(float(np.median(x)),4) if x else None
+              return {"first":sum(r["steps"]>=1 for r in rows),"second":sum(r["steps"]>=2 for r in rows),
+                      "second_lift":sum(r["before_lift"] is not None for r in rows),
+                      "qualified_four":sum(r["qualified"] for r in rows),
+                      "qualified_by_side":[sum(r["qualified"] and r["side"]==s for r in rows) for s in (0,1)],
+                      "timeouts":sum(r["release"] is not None and r["release"]["timeout"] for r in rows),
+                      "handoff":{k:median("handoff",k) for k in ("fraction","load","x","z","vx","vz","cx","cz")},
+                      "before_lift":{k:median("before_lift",k) for k in ("fraction","load","x","z","vx","vz","cx","cz")}}
+          
+          torch.set_num_threads(1)
+          xml=Path("warm/angelina.xml").read_text()
+          actor=FrozenLift(PPO.load("previous/policy.zip",device="cpu"))
+          lift=FrozenLift(PPO.load("lift/lift_policy.zip",device="cpu"))
+          e=Course(xml,"walk",lift)
+          rows={m:evaluate(e,actor,lift,m) for m in ("immediate","load","capture")}
+          firsts=[tuple(r["steps"]>=1 for r in rs) for rs in rows.values()]
+          assert firsts[0]==firsts[1]==firsts[2]
+          report={k:summarize(rs) for k,rs in rows.items()}
+          out=Path("walk_results");out.mkdir()
+          (out/"handoff.json").write_text(json.dumps({"summary":report,"rows":rows}))
+          print("WALK_HANDOFF_FINAL",json.dumps(report),flush=True)
+          PY
+          python -m py_compile feedback_train/night_locomotion.py feedback_train/walk_contact_handoff.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - run: python -u feedback_train/walk_contact_handoff.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-walk-contact-handoff
+          path: walk_results/
+          if-no-files-found: ignore
+          retention-days: 14
