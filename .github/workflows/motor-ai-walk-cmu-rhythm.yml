@@ -1,0 +1,168 @@
+name: Angelina - learn continuous walking rhythm from one real motion recording
+on:
+  push:
+    branches: [motor-ai-walk-cmu-rhythm]
+    paths: ['.github/workflows/motor-ai-walk-cmu-rhythm.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-walk-support-fade
+          run-id: 48251371537
+          github-token: ${{github.token}}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-lift-mirror
+          run-id: 48133339366
+          github-token: ${{github.token}}
+          path: lift
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-support-v4
+          run-id: 48180487955
+          github-token: ${{github.token}}
+          path: warm
+      - run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("feedback_train/night_locomotion.py")
+          s=p.read_text()
+          a='use_guide=not self.foot_lifted and (self.mode!="run" or self.progress_count==0)'
+          b='        if self.training_mode and self.mode=="place":'
+          c='        if first_mark:reward+=3.'
+          assert all(s.count(x)==1 for x in (a,b,c))
+          s=s.replace(a,'use_guide=not self.foot_lifted and self.progress_count==0')
+          s=s.replace(b,'        if self.training_mode and self.mode in ("place","walk"):')
+          s=s.replace(c,'        if self.training_mode and self.mode=="walk" and self.progress_count:\n            speed=float(np.clip(-d.qvel[2],-.25,.48))\n            reward+=.22*speed-.025-.055*(not feet.any())\n        if first_mark:reward+=3.')
+          p.write_text(s)
+          PY
+          cat > feedback_train/walk_continuous.py <<'PY'
+          from functools import partial
+          from pathlib import Path
+          import json,time
+          import torch
+          import numpy as np
+          import mujoco as mj
+          from stable_baselines3 import PPO
+          from stable_baselines3.common.callbacks import BaseCallback
+          from stable_baselines3.common.vec_env import SubprocVecEnv
+          from night_locomotion import Course,FrozenLift,evaluate
+          from night_recovery import VAL,TEST
+          
+
+          # CMU Graphics Lab Motion Capture Database, clip 07_01, NSF EIA-0196217.
+          # Only 17 median flexion features are used for a training objective, not playback.
+          REFERENCE=json.loads("{\"source\":\"https://mocap.cs.cmu.edu/search.php?subjectnumber=7\",\"clip\":\"07_01.amc\",\"sha256\":\"97cdb8296c5a9a37a2eaca7ce214b9dbaef49016f7e28c22c5b74688fcd8e0e3\",\"half_step_s\":0.5458333333333333,\"knee_deg\":[[5.89,17.63],[0,16.701],[0,20.664],[0,24.049],[0,28.825],[26.575,32.523],[45.045,30.721],[57.843,27.159],[65.096,24.717],[68.488,20.011],[68.287,17.278],[65.322,17.244],[59.25,17.727],[50,16.677],[38.265,11.943],[28.183,1.404],[25.058,0]]}")
+          CURVE=np.deg2rad(np.asarray(REFERENCE["knee_deg"]))
+          
+          class ReferenceCourse(Course):
+              def __init__(self,xml,guide):
+                  super().__init__(xml,"walk",guide,True)
+                  self.knees=np.asarray([self.model.jnt_qposadr[self.model.joint("Shin"+s+"_x").id] for s in ("L","R")])
+                  self.stride_ref_weight=1.
+              def step(self,act):
+                  swing=self.side
+                  phase_start=self.phase_start
+                  obs,reward,done,cut,info=super().step(act)
+                  t=(self.count-phase_start)*self.dt
+                  feet,hit=self._contacts()
+                  if self.stride_ref_weight>0 and not hit and feet[1-swing] and self._upright()[1]>.84 and t<.80:
+                      phase=min(1.,t/REFERENCE["half_step_s"])
+                      sample=phase*(len(CURVE)-1)
+                      dst=min(len(CURVE)-2,int(sample))
+                      qref=.8*(CURVE[dst]+(sample-dst)*(CURVE[dst+1]-CURVE[dst]))
+                      q=np.abs(self.state.qpos[self.knees[[swing,1-swing]]])
+                      err=np.linalg.norm((q-qref)*[1.,.55])
+                      forward=float(np.clip(-self.state.qvel[2],0.,.50))
+                      reward+=self.stride_ref_weight*(.20*np.exp(-err/.36)*min(1.,forward/.22))
+                  return obs,float(reward),done,cut,info
+          
+          def audit(data):
+              rows=data["rows"]
+              ok=[]
+              for x in rows:
+                  marks=x["footfalls"]
+                  if len(marks)!=4: continue
+                  gaps=[b["seconds"]-a["seconds"] for a,b in zip(marks,marks[1:])]
+                  if (x["success"] and max(gaps)<=.85 and x["speed_m_s"]>=.24
+                      and all(b["side"]!=a["side"] for a,b in zip(marks,marks[1:]))):
+                      ok.append(x)
+              return {"trials":len(rows),"four":sum(x["completed_steps"]==4 for x in rows),
+                      "qualified_four":len(ok),"qualified_by_side":[sum(x["side"]==side for x in ok) for side in range(2)],
+                      "steps_at_least":[sum(x["completed_steps"]>=n for x in rows) for n in range(1,5)],
+                      "mean_speed_m_s":round(data["mean_speed_m_s"],3)}
+          
+          def order(q):
+              return (q["qualified_four"],q["four"],*reversed(q["steps_at_least"][1:]),q["steps_at_least"][0],q["mean_speed_m_s"])
+          
+          class Keep(BaseCallback):
+              def __init__(self,xml,guide,out,key):
+                  super().__init__(); self.xml=xml; self.guide=guide; self.out=out
+                  self.best=key; self.next=0; self.until=time.monotonic()+19*60
+              def _on_step(self): return time.monotonic()<self.until
+              def _on_rollout_start(self):
+                  self.training_env.set_attr("difficulty",min(1.,.70+self.num_timesteps/140000.))
+                  self.training_env.set_attr("stride_ref_weight",max(.12,1.-self.num_timesteps/110000.))
+                  if self.num_timesteps>=self.next:
+                      self.next=self.num_timesteps+24576; self.check()
+              def check(self):
+                  q=audit(evaluate(self.xml,"walk",self.guide,self.model,VAL))
+                  print("WALK_CONTINUOUS_PROGRESS",self.num_timesteps,json.dumps(q),flush=True)
+                  if order(q)>self.best:
+                      self.best=order(q); self.model.save(self.out/"policy.zip")
+          
+          def main():
+              torch.set_num_threads(1)
+              xml=Path("warm/angelina.xml").read_text()
+              guide=FrozenLift(PPO.load("lift/lift_policy.zip",device="cpu"))
+              init=PPO.load("previous/policy.zip",device="cpu")
+              out=Path("walk_results"); out.mkdir(exist_ok=True)
+              init.save(out/"policy.zip")
+              before=audit(evaluate(xml,"walk",guide,init,TEST))
+              initial=audit(evaluate(xml,"walk",guide,init,VAL))
+              print("WALK_CONTINUOUS_BASELINE",json.dumps(before),flush=True)
+              env=SubprocVecEnv([partial(ReferenceCourse,xml,guide) for _ in range(4)],start_method="spawn")
+              try:
+                  net=PPO.load("previous/policy.zip",env=env,device="cpu",custom_objects={"learning_rate":1.1e-4})
+                  net.set_random_seed(618251)
+                  cb=Keep(xml,guide,out,order(initial))
+                  net.learn(163840,callback=cb,reset_num_timesteps=True)
+                  cb.check()
+              finally:
+                  env.close()
+              best=PPO.load(out/"policy.zip",device="cpu")
+              holdout=evaluate(xml,"walk",guide,best,TEST,trace=True)
+              after=audit(holdout)
+              passed=after["qualified_four"]>=75 and min(after["qualified_by_side"])>=35
+              report={"baseline":before,"after":after,"passed":passed,"scored_model_has_no_assist":True,"reference_scope":"training reward only","reference":REFERENCE,"steps_in_training":net.num_timesteps}
+              print("WALK_CONTINUOUS_FINAL",json.dumps(report),flush=True)
+              (out/"report.json").write_text(json.dumps({"summary":report,"holdout":holdout},indent=2))
+          if __name__=="__main__": main()
+          PY
+          python -m py_compile feedback_train/night_locomotion.py feedback_train/walk_continuous.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - run: python -u feedback_train/walk_continuous.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-walk-cmu-rhythm
+          path: walk_results/
+          if-no-files-found: ignore
+          retention-days: 14
