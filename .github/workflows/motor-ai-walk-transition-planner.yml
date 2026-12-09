@@ -1,0 +1,184 @@
+name: Angelina - search feasible second steps in the real dynamics
+on:
+  push:
+    branches: [motor-ai-walk-transition-planner]
+    paths: ['.github/workflows/motor-ai-walk-transition-planner.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MUJOCO_GL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-walk-foot-tracking
+          run-id: 48260289170
+          github-token: ${{github.token}}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-lift-mirror
+          run-id: 48133339366
+          github-token: ${{github.token}}
+          path: lift
+      - uses: actions/download-artifact@v4
+        with:
+          name: angelina-night-support-v4
+          run-id: 48180487955
+          github-token: ${{github.token}}
+          path: warm
+      - run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("feedback_train/night_locomotion.py")
+          s=p.read_text()
+          a='use_guide=not self.foot_lifted and (self.mode!="run" or self.progress_count==0)'
+          assert s.count(a)==1
+          p.write_text(s.replace(a,'use_guide=not self.foot_lifted and (self.progress_count==0 or (getattr(self,"rearm",False) and not getattr(self,"search_action",False)))'))
+          PY
+          cat > feedback_train/walk_transition_planner.py <<'PY'
+          from pathlib import Path
+          import copy, json, re
+          import numpy as np
+          import mujoco as mj
+          import torch
+          from stable_baselines3 import PPO
+          from night_locomotion import Course,FrozenLift
+          
+          FIELDS=("previous","count","pose","zero_height","side","distance","foot_lifted",
+                  "started","cleared","transfer_ticks","held","goal_mark","potential","phase_start",
+                  "progress_count","best_flight","flight_ticks","flights","peak_height",
+                  "min_error","trace_foot","force")
+          SPEC=mj.mjtState.mjSTATE_INTEGRATION
+          BLOCKS=7
+          
+          def snapshot(e):
+              z=np.empty(mj.mj_stateSize(e.model,SPEC))
+              mj.mj_getState(e.model,e.state,z,SPEC)
+              return z,{k:copy.deepcopy(getattr(e,k)) for k in FIELDS}
+          
+          def restore(e,s):
+              mj.mj_setState(e.model,e.state,s[0],SPEC)
+              for k,v in s[1].items():setattr(e,k,copy.deepcopy(v))
+              mj.mj_forward(e.model,e.state)
+              return e.task_obs(e._contacts()[0])
+          
+          def run(e,s,actor,lift,actuator,seq,trace=False):
+              obs=restore(e,s)
+              side=e.side; stance=1-side
+              best_score=-100.; held=0; lift_seen=False; contact=False; records=[]
+              ticks=round(.85/e.dt); z={}
+              first_z=float(e.state.qpos[2])
+              for t in range(ticks):
+                  if not e.foot_lifted:
+                      nominal=lift(e.guide_obs(e._contacts()[0]))
+                  else:nominal=actor(obs)
+                  a=nominal.copy()
+                  a[actuator]+=seq[min(BLOCKS-1,t*BLOCKS//ticks)]
+                  a=np.clip(a,-1,1)
+                  if trace:records.append({"obs":obs.tolist(),"target_action":a.tolist(),"t":t*e.dt})
+                  obs,_,dead,cut,z=e.step(a)
+                  if e.progress_count>=2:
+                      progress=first_z-float(e.state.qpos[2])
+                      return (30.+max(-1.,min(1.,progress)),{"completed":True,"held":e.rule["hold"],"lift":True,"contact":True,"elapsed":(t+1)*e.dt,"forward_body_m":progress,"records":records})
+                  xy=e._sole_xy()
+                  delta=xy[side]-e.pose[side]
+                  drift=float(np.linalg.norm(xy[stance]-e.pose[stance]))
+                  lift_seen=lift_seen or e.foot_lifted
+                  contact=contact or e.goal_mark
+                  held=max(held,e.held)
+                  err=float(np.hypot(-delta[1]-e.distance,delta[0]))
+                  pos=np.exp(-err/.08)
+                  speed=float(np.clip(-e.state.qvel[2],-.5,.65))
+                  forward=float(np.clip(first_z-e.state.qpos[2],-.25,.30))
+                  upright=float(e._upright()[1])
+                  if not dead and not cut:
+                      val=1.6*float(e.foot_lifted)+3.*pos+4.*e.goal_mark+.75*e.held+2.*upright+1.1*speed+3.*forward-9.*drift
+                      best_score=max(best_score,val)
+                  if dead or cut:break
+              return (best_score+.008*t-.025*float(np.mean(seq**2)),
+                      {"completed":False,"held":held*e.dt,"lift":lift_seen,"contact":contact,"elapsed":(t+1)*e.dt,
+                       "forward_body_m":first_z-float(e.state.qpos[2]),"records":records})
+          
+          def solve(e,s,actor,lift,actuator,rng):
+              zero=np.zeros((BLOCKS,len(actuator)),dtype=np.float32)
+              b,base=run(e,s,actor,lift,actuator,zero)
+              b2,base2=run(e,s,actor,lift,actuator,zero)
+              assert abs(b-b2)<1e-7 and base==base2, (b,b2)
+              mean=zero.copy();sigma=np.full_like(mean,.21); best=(b,zero.copy())
+              for it in range(13):
+                  pool=np.concatenate(([best[1]],rng.normal(mean,sigma,size=(63,*mean.shape)).astype(np.float32)))
+                  np.clip(pool,-.75,.75,out=pool)
+                  values=[]
+                  for x in pool:
+                      quality,_=run(e,s,actor,lift,actuator,x)
+                      values.append(quality)
+                      if quality>best[0]:best=(quality,x.copy())
+                  top=pool[np.argsort(values)[-9:]]
+                  mean=.15*mean+.85*top.mean(axis=0)
+                  sigma=np.maximum(.08,.20*sigma+.80*top.std(axis=0))
+                  if best[0]>=30.:break
+              score,result=run(e,s,actor,lift,actuator,best[1],trace=best[0]>=30.)
+              return base,result,score
+          
+          def main():
+              torch.set_num_threads(1)
+              xml=Path("warm/angelina.xml").read_text()
+              lift=FrozenLift(PPO.load("lift/lift_policy.zip",device="cpu"))
+              actor=FrozenLift(PPO.load("previous/policy.zip",device="cpu"))
+              e=Course(xml,"walk",lift)
+              names=[e.model.joint(i).name for i in e.model.actuator_trnid[:,0]]
+              act=np.array([i for i,n in enumerate(names) if re.search(r"(hip|knee|ankle|spine|pelvis|waist|abdomen)",n,re.I)])
+              if len(act)<8:act=np.arange(len(names))
+              tasks=[]; seen=[0,0]
+              rng=np.random.default_rng(942086)
+              for i in range(70):
+                  side=i%2;seed=290000+i
+                  if seen[side]>=8:continue
+                  e.search_action=False
+                  obs,_=e.reset(seed=seed,options={"side":side})
+                  while True:
+                      obs,_,dead,cut,z=e.step(actor(obs))
+                      if dead or cut:break
+                      if e.progress_count==1:
+                          s=snapshot(e)
+                          start_obs=restore(e,s)
+                          np.testing.assert_allclose(obs,start_obs,atol=2e-5,rtol=2e-5)
+                          e.search_action=True
+                          base,res,score=solve(e,s,actor,lift,act,rng)
+                          seen[side]+=1
+                          tasks.append({"side":side,"seed":seed,"baseline":base,"planned":res,"score":score})
+                          print("WALK_PLAN_CASE",seed,side,base["completed"],res["completed"],res["contact"],res["held"],round(score,3),flush=True)
+                          break
+                  if min(seen)>=8:break
+              assert seen==[8,8],seen
+              out=Path("walk_results");out.mkdir()
+              (out/"second_step_teacher.json").write_text(json.dumps({"names":names,"actuators":act.tolist(),"cases":tasks}))
+              keys=["lift","contact","completed"]
+              report={way:{k:sum(row[way][k] for row in tasks) for k in keys} for way in ("baseline","planned")}
+              report.update(seeds=len(tasks),offline_optimizer_not_controller=True,unchanged_contacts_and_step_gate=True)
+              print("WALK_PLAN_FINAL",json.dumps(report),flush=True)
+          if __name__=="__main__":main()
+          PY
+          python -m py_compile feedback_train/night_locomotion.py feedback_train/walk_transition_planner.py
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install mujoco==3.3.7 stable-baselines3==2.6.0 gymnasium==1.1.1
+      - run: python -u feedback_train/walk_transition_planner.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angelina-walk-transition-planner
+          path: walk_results/
+          if-no-files-found: ignore
+          retention-days: 14
