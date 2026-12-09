@@ -1,0 +1,50 @@
+name: Life - Android native physics compatibility probe
+on:
+  push:
+    branches: [motor-ai-android-physics-port]
+    paths: ['.github/workflows/motor-ai-android-physics-port.yml']
+permissions:
+  contents: read
+jobs:
+  arm64-compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Get the same MuJoCo version used for training
+        run: git clone --depth 1 --branch 3.3.7 https://github.com/google-deepmind/mujoco.git upstream
+      - name: Cross-compile physics library for Android ARM64
+        run: |
+          set -euo pipefail
+          NDK="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
+          test -f "$NDK/build/cmake/android.toolchain.cmake"
+          printf 'ANDROID_NDK=%s\n' "$NDK" >> "$GITHUB_ENV"
+          cmake -S upstream -B b -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_shared \
+            -DMUJOCO_BUILD_EXAMPLES=OFF -DMUJOCO_BUILD_SIMULATE=OFF \
+            -DMUJOCO_BUILD_TESTS=OFF -DMUJOCO_ENABLE_AVX_INTRINSICS=OFF
+          cmake --build b --target mujoco --parallel 4
+      - name: Inspect format, exports and dependencies
+        run: |
+          set -euo pipefail
+          mkdir -p probe
+          llvm="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          so="$(find b -type f -name 'libmujoco.so*' -print -quit)"
+          test -n "$so"
+          "$llvm" -h -d -n -l "$so" | tee probe/elf.txt
+          "$llvm" --dyn-syms --wide "$so" > probe/symbols.txt
+          grep -q 'AArch64' probe/elf.txt
+          grep -q 'mj_step' probe/symbols.txt
+          grep -q 'mj_loadXML' probe/symbols.txt
+          grep -q 'Android' probe/elf.txt
+          cp "$so" probe/libmujoco.so
+          cp upstream/LICENSE probe/LICENSE
+          du -b probe/libmujoco.so
+          printf 'Android ARM64 cross-compilation only. No device or integration runtime test.\n' > probe/scope.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: life-android-arm64-physics-probe
+          path: probe/
+          if-no-files-found: ignore
+          retention-days: 14
