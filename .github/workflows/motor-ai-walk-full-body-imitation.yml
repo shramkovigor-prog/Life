@@ -300,9 +300,9 @@ jobs:
                   self.observation_space=Box(-np.inf,np.inf,(151+EXTRA,),dtype=np.float32)
                   super().reset(seed=340001,options={"side":0})
                   self.geo=Geometry(self)
-              def phase(self):return (self.count*self.dt/PERIOD+self.offset)%1.
+              def gait_phase(self):return (self.count*self.dt/PERIOD+self.offset)%1.
               def task_obs(self,feet):
-                  t=2*np.pi*self.phase()
+                  t=2*np.pi*self.gait_phase()
                   return np.r_[super().task_obs(feet),np.float32(np.sin(t)),np.float32(np.cos(t))].astype(np.float32)
               def reset(self,*,seed=None,options=None):
                   _,info=super().reset(seed=seed,options=options)
@@ -327,7 +327,7 @@ jobs:
                   obs,r,done,cut,z=super().step(a)
                   assert not np.any(self.state.xfrc_applied)
                   if self.training_mode and not (done or cut):
-                      phase=self.phase()
+                      phase=self.gait_phase()
                       pose=float(np.average(np.mean((self.geo.vectors(self.state)-self.geo.goal(phase))**2,axis=1),weights=WEIGHT))
                       feet,_=self._contacts()
                       forward=float(-self.state.qvel[2])
@@ -348,7 +348,7 @@ jobs:
                           assert e.poses is None and not e.training_mode
                           first=False
                       obs,_,d,t,z=e.step(policy(obs))
-                      poses.append(float(np.sqrt(np.mean((e.geo.vectors(e.state)-e.geo.goal(e.phase()))**2))))
+                      poses.append(float(np.sqrt(np.mean((e.geo.vectors(e.state)-e.geo.goal(e.gait_phase()))**2))))
                       if d or t:break
                   marks=z["footfalls"]
                   gaps=[y["seconds"]-x["seconds"] for x,y in zip(marks,marks[1:])]
